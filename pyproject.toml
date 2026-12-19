@@ -1,0 +1,41 @@
+[build-system]
+requires = ["scikit-build-core>=0.10"]
+build-backend = "scikit_build_core.build"
+
+[project]
+name = "metal-lm"
+version = "0.1.0"
+description = "Apple Silicon Metal-first LLM inference engine CLI"
+requires-python = ">=3.11"
+dependencies = [
+    "typer>=0.15",
+    "rich>=13.9",
+    "textual>=1.0",
+    "huggingface-hub>=0.26",
+    "starlette>=0.41",
+    "uvicorn>=0.32",
+]
+
+[project.scripts]
+metal-lm = "metal_lm.cli:app"
+
+[dependency-groups]
+dev = [
+    "httpx>=0.27",
+    "pytest>=8.0",
+]
+
+[tool.scikit-build]
+wheel.packages = ["python/metal_lm"]
+wheel.py-api = "py3"
+cmake.build-type = "Release"
+build.targets = ["metal_lm_shared"]
+install.strip = false
+sdist.exclude = [
+    "models/**",
+    "build/**",
+    ".venv/**",
+    "scripts/.venv/**",
+    ".pytest_cache/**",
+    "**/__pycache__/**",
+]

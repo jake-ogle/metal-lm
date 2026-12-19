@@ -1,0 +1,11 @@
+[project]
+name = "metal-lm-scripts"
+version = "0.1.0"
+description = "Reference verification and parity harness for metal-lm"
+requires-python = ">=3.11"
+dependencies = [
+    "torch>=2.5",
+    "transformers>=4.46",
+    "safetensors>=0.4",
+    "huggingface-hub>=0.26",
+]

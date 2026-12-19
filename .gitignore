@@ -1,0 +1,43 @@
+# Build artifacts (CMake / C++ / Metal / scikit-build-core)
+build/
+dist/
+*.a
+*.o
+*.so
+*.dylib
+*.air
+*.metallib
+*.whl
+CMakeUserPresets.json
+compile_commands.json
+
+# Python / uv / test & lint caches
+.venv/
+scripts/.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Model weights, caches & telemetry logs
+models/
+*.safetensors
+*.bin
+*.gguf
+*.jsonl
+.cache/
+
+# macOS & editors
+.DS_Store
+.AppleDouble
+.LSOverride
+*.swp
+*.swo
+*~
+.vscode/
+.idea/
