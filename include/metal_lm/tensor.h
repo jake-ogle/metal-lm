@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <numeric>
 #include <string>
 #include <vector>
@@ -30,7 +31,13 @@ struct TensorView {
     size_t numel() const noexcept {
         if (shape.empty()) return 0;
         size_t n = 1;
-        for (int64_t d : shape) n *= static_cast<size_t>(d);
+        for (int64_t d : shape) {
+            if (d < 0) return 0;
+            const size_t ud = static_cast<size_t>(d);
+            if (ud == 0) return 0;
+            if (n > std::numeric_limits<size_t>::max() / ud) return 0;
+            n *= ud;
+        }
         return n;
     }
 

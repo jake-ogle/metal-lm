@@ -1,6 +1,11 @@
 #include <metal_stdlib>
 using namespace metal;
 
+struct EmbedParams {
+    uint hidden_size;
+    float scale;
+};
+
 struct GemvParams {
     uint N;
     uint K;
@@ -27,6 +32,15 @@ struct RmsNormParams {
     uint rows;
     uint hidden_size;
     float eps;
+    float weight_offset;
+};
+
+struct HeadRmsNormParams {
+    uint seq_len;
+    uint num_heads;
+    uint head_dim;
+    float eps;
+    float weight_offset;
 };
 
 struct RopeParams {
@@ -46,6 +60,7 @@ struct RopeKvParams {
     float rope_mscale;
     float attn_scale_beta;
     uint orig_max_pos;
+    uint rotary_dim;
 };
 
 struct KvAppendParams {
@@ -65,6 +80,8 @@ struct AttentionParams {
     uint pos_offset;
     float scale;
     uint is_causal;
+    uint window_size;
+    float softcap;
 };
 
 struct AttentionSplitParams {
@@ -75,6 +92,41 @@ struct AttentionSplitParams {
     uint kv_len;
     uint num_splits;
     float scale;
+    uint window_size;
+    float softcap;
+};
+
+struct SoftcapParams {
+    uint n;
+    float cap;
+};
+
+struct MoeRouterParams {
+    uint seq_len;
+    uint num_experts;
+    uint top_k;
+    uint norm_topk_prob;
+};
+
+struct MoeGemvParams {
+    uint N;
+    uint K;
+    uint top_k;
+    uint use_gelu;
+};
+
+struct QuantMoeGemvParams {
+    uint N;
+    uint K;
+    uint group_size;
+    uint top_k;
+    uint use_gelu;
+};
+
+struct MoeReduceParams {
+    uint seq_len;
+    uint hidden_size;
+    uint top_k;
 };
 
 struct QuantGemvParams {
@@ -105,4 +157,5 @@ struct QuantGemmParams {
 struct QuantEmbedParams {
     uint hidden_size;
     uint group_size;
+    float scale;
 };

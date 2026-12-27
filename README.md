@@ -18,7 +18,7 @@
 - **Automatic Multi-Turn KV-Cache Prefix Reuse** — Stateful `Session` tracks cached token IDs against the GPU KV cache, computing the longest common prefix (LCP) on each turn so repeated system prompts and conversation history are never re-prefilled.
 - **Layered API Surface** — `libmetal_lm_core.a` (C++20) → `libmetal_lm.dylib` (stable C-ABI for Python/Rust/Swift) → `metal_lm` (`ctypes` + Typer/Rich CLI).
 
-> **Supported Models:** Decoder-only & bidirectional Transformers with RoPE/YaRN, RMSNorm, SwiGLU MLP, and GQA (e.g., Qwen2/2.5, Llama 3/3.1/3.2, Mistral, Ministral3 / `NemotronForDecision`) in FP16, BF16, or MLX-compatible affine group-quantized Q4/Q8 safetensors format.
+> **Supported Models:** Decoder-only, bidirectional, and Mixture-of-Experts (MoE) Transformers with RoPE/YaRN/Partial-RoPE, RMSNorm (standard, zero-centered Gemma, & QK-Norm), SwiGLU/GeGLU MLP, GQA (`head_dim=64/128/256`), sliding-window attention, and logit softcapping — covering **Qwen2/2.5/3**, **Qwen3-MoE** (e.g. `Qwen3-30B-A3B`), **Llama 3/3.1/3.2**, **Gemma 2/3**, **Phi-3/3.5/4**, **Mistral/Mixtral**, and **Ministral3 / `NemotronForDecision`** in FP16, BF16, or MLX-compatible affine group-quantized Q4/Q8 safetensors format.
 
 ---
 
@@ -79,8 +79,16 @@ metal-lm decide NVIDIA-Nemotron-3.5-Decision-8B-BF16-Q4 \
   --state "Customer reports order #1234 was double-charged." \
   --question "Is this a billing issue?"
 
-# List downloaded models in ~/.metal-lm/models
+# Check Apple Silicon Metal GPU, native library, and model store health
+metal-lm doctor
+
+# List compatible models sized for your Mac's Apple Silicon GPU & unified memory
+metal-lm catalog
+metal-lm catalog --task code --ctx 16384
+
+# List or remove downloaded models in ~/.metal-lm/models
 metal-lm models
+metal-lm rm Qwen2.5-0.5B-Instruct --yes
 ```
 
 ### 4. Run Inference, Chat, TUI, Decision Scoring, and Benchmarks
@@ -104,8 +112,8 @@ metal-lm tui Qwen2.5-0.5B-Instruct
 # End-to-end prefill & decode benchmarks
 metal-lm bench Qwen2.5-0.5B-Instruct
 
-# Start an OpenAI-compatible local server for agent harnesses (pi, Aider, OpenCode, SDKs)
-metal-lm serve Qwen2.5-Coder-7B-Instruct-4bit --port 8080 --max-ctx 16384
+# Start an OpenAI-compatible & Decision local/production server (multi-slot KV cache, Prometheus /metrics)
+metal-lm serve Qwen2.5-Coder-7B-Instruct-4bit --port 8080 --max-ctx 16384 --kv-slots 2
 
 # Quantize any BF16/FP16 model to 4-bit or 8-bit MLX-compatible safetensors (~240 ms)
 metal-lm quantize Qwen2.5-0.5B-Instruct Qwen2.5-0.5B-Q4 --bits 4 --group-size 64

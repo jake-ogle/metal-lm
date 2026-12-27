@@ -5,13 +5,17 @@
 #include "metal_lm/types.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <iostream>
+#include <limits>
 #include <numeric>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -208,13 +212,13 @@ void bench_e2e_model(metal_lm::metal::Device& dev,
         }
         const double w_ms = median_ms(wall_runs);
         const double g_ms = median_ms(gpu_runs);
-        const double tps = static_cast<double>(pp) / (w_ms / 1e3);
+        const double tps = (w_ms > 0.0) ? (static_cast<double>(pp) / (w_ms / 1e3)) : 0.0;
         std::printf("  pp%-4u   wall=%7.2f ms   gpu=%7.2f ms   %8.1f tok/s\n",
                     pp, w_ms, g_ms, tps);
     }
 
     // Token generation benchmark (decode)
-    {
+    if (tg_len > 0u) {
         kv.reset();
         std::vector<uint32_t> seed_prompt = {151644u, 8948u, 198u, 2610u, 525u, 264u, 10950u};
         model->forward(seed_prompt, kv);
@@ -233,14 +237,15 @@ void bench_e2e_model(metal_lm::metal::Device& dev,
             tok = sampler.sample(model->logits());
         }
 
-        const double wall_tps = static_cast<double>(tg_len) / (total_wall / 1e3);
+        const double wall_tps =
+            (total_wall > 0.0) ? (static_cast<double>(tg_len) / (total_wall / 1e3)) : 0.0;
         std::vector<double> sorted_gpu = per_tok_gpu;
         std::sort(sorted_gpu.begin(), sorted_gpu.end());
         const double gpu_min = sorted_gpu.front();
         const double gpu_p50 = sorted_gpu[sorted_gpu.size() / 2];
         const double gpu_p90 = sorted_gpu[(sorted_gpu.size() * 9) / 10];
         const double eff_gbps =
-            (static_cast<double>(model->weight_bytes()) / 1e9) / (gpu_p50 / 1e3);
+            (gpu_p50 > 0.0) ? ((static_cast<double>(model->weight_bytes()) / 1e9) / (gpu_p50 / 1e3)) : 0.0;
         std::printf("  tg%-4u   wall=%7.2f ms   gpu(min/p50/p90)=%.2f/%.2f/%.2f ms   %6.1f tok/s   eff BW=%5.1f GB/s\n",
                     tg_len, total_wall, gpu_min, gpu_p50, gpu_p90, wall_tps, eff_gbps);
         if (do_profile && per_tok_gpu.size() >= 16) {
@@ -282,8 +287,19 @@ int main(int argc, char** argv) {
                 run_micro = false;
             } else if (arg == "--profile") {
                 do_profile = true;
-            } else if (arg == "--tg" && i + 1 < argc) {
-                tg_len = static_cast<uint32_t>(std::stoul(argv[++i]));
+            } else if (arg == "--tg") {
+                if (i + 1 >= argc) throw std::invalid_argument("Missing value for --tg");
+                const char* s = argv[++i];
+                if (!*s || s[0] == '-' || s[0] == '+') {
+                    throw std::invalid_argument(std::string("Invalid value for --tg: ") + s);
+                }
+                errno = 0;
+                char* end = nullptr;
+                unsigned long long v = std::strtoull(s, &end, 10);
+                if (errno != 0 || end == s || *end != '\0' || v > std::numeric_limits<uint32_t>::max()) {
+                    throw std::invalid_argument(std::string("Invalid value for --tg: ") + s);
+                }
+                tg_len = static_cast<uint32_t>(v);
             }
         }
 

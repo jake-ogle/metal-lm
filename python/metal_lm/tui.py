@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import math
 import threading
 import time
 from pathlib import Path
 
+from rich.markup import escape as rich_escape
 from textual import on, work
 from textual.app import App, ComposeResult
 from textual.binding import Binding
@@ -22,6 +24,7 @@ from .native import (
     TelemetrySnapshot,
 )
 from .telemetry import TelemetryRecorder
+from .tools import DEFAULT_SYSTEM_PROMPT
 
 
 def _fmt_mb(mb: float) -> str:
@@ -58,7 +61,7 @@ class MessageWidget(Static):
         else:
             prefix = "[bold yellow]sys>[/bold yellow] "
         # Escape Rich markup inside model/user content so brackets never break rendering
-        safe = self._text.replace("[", r"\[")
+        safe = rich_escape(self._text)
         self.update(f"{prefix}{safe}")
 
 
@@ -158,9 +161,9 @@ class TelemetryPanel(VerticalScroll):
             f"[{status_style}]{status}[/{status_style}]{stop_part}\n"
             f"[bold]Turns:[/bold] {snap.turn_index}  "
             f"[bold]Total Gen:[/bold] {snap.total_tokens_generated:,} tok  "
-            f"[bold]Events:[/bold] {len(recorder.events)}\n"
+            f"[bold]Events:[/bold] {recorder.total_events}\n"
             f"[dim]temp={opts.temperature:.2f} top_p={opts.top_p:.2f} "
-            f"top_k={opts.top_k} max={opts.max_tokens}[/dim]"
+            f"min_p={opts.min_p:.2f} top_k={opts.top_k} max={opts.max_tokens}[/dim]"
         )
         self.query_one("#tel-session", Static).update(sess_text)
 
@@ -270,12 +273,13 @@ class MetalLMTUI(App[None]):
     def __init__(
         self,
         model_dir: Path,
-        system_prompt: str = "You are a helpful assistant.",
+        system_prompt: str = DEFAULT_SYSTEM_PROMPT,
         max_tokens: int = 512,
         max_ctx: int = 4096,
         temperature: float = 0.7,
         top_k: int = 40,
         top_p: float = 0.9,
+        min_p: float = 0.0,
         repeat_penalty: float = 1.05,
         seed: int = 42,
         telemetry_log: Path | None = None,
@@ -289,6 +293,7 @@ class MetalLMTUI(App[None]):
             temperature=temperature,
             top_k=top_k,
             top_p=top_p,
+            min_p=min_p,
             repeat_penalty=repeat_penalty,
             seed=seed,
         )
@@ -299,6 +304,8 @@ class MetalLMTUI(App[None]):
         self.recorder: TelemetryRecorder | None = None
         self.history: list[ChatMessage] = []
         self._cancel_event = threading.Event()
+        self._gen_done_event = threading.Event()
+        self._gen_done_event.set()
         self._generating = False
         self._turn_counter = 0
         self._last_stop = ""
@@ -316,9 +323,21 @@ class MetalLMTUI(App[None]):
         yield Footer()
 
     def on_mount(self) -> None:
-        self.engine = Engine.load(self.model_dir)
-        self.session = self.engine.create_session(max_ctx=self.max_ctx)
-        self.recorder = TelemetryRecorder(self.engine.info, log_path=self.telemetry_log)
+        try:
+            self.engine = Engine.load(self.model_dir)
+            self.session = self.engine.create_session(max_ctx=self.max_ctx)
+            self.recorder = TelemetryRecorder(self.engine.info, log_path=self.telemetry_log)
+        except BaseException:
+            if self.recorder is not None:
+                self.recorder.close()
+                self.recorder = None
+            if self.session is not None:
+                self.session.close()
+                self.session = None
+            if self.engine is not None:
+                self.engine.close()
+                self.engine = None
+            raise
 
         info = self.engine.info
         self.title = f"metal-lm — {self.model_dir.name}"
@@ -338,12 +357,19 @@ class MetalLMTUI(App[None]):
 
     def on_unmount(self) -> None:
         self._cancel_event.set()
+        if self.session is not None:
+            self.session.cancel()
+        # Wait for any active generation worker to exit C++ before freeing Metal resources.
+        self._gen_done_event.wait(timeout=15.0)
         if self.recorder is not None:
             self.recorder.close()
+            self.recorder = None
         if self.session is not None:
             self.session.close()
+            self.session = None
         if self.engine is not None:
             self.engine.close()
+            self.engine = None
 
     def _add_message(self, role: str, text: str) -> MessageWidget:
         transcript = self.query_one("#transcript", VerticalScroll)
@@ -366,6 +392,8 @@ class MetalLMTUI(App[None]):
     def action_cancel_generation(self) -> None:
         if self._generating:
             self._cancel_event.set()
+            if self.session is not None:
+                self.session.cancel()
 
     def action_reset_session(self) -> None:
         if self._generating or self.session is None or self.recorder is None:
@@ -382,11 +410,16 @@ class MetalLMTUI(App[None]):
         if self.recorder is None:
             return
         out_path = self.telemetry_log or Path("metal_lm_telemetry.jsonl")
-        n = self.recorder.export_jsonl(out_path)
-        self._add_message("system", f"Exported {n} telemetry events to {out_path}")
+        try:
+            n = self.recorder.export_jsonl(out_path)
+            self._add_message("system", f"Exported {n} telemetry events to {out_path}")
+        except OSError as exc:
+            self._add_message("system", f"Export failed: {exc}")
 
     def action_quit_app(self) -> None:
         self._cancel_event.set()
+        if self.session is not None:
+            self.session.cancel()
         self.exit()
 
     @on(Input.Submitted, "#prompt-input")
@@ -419,7 +452,7 @@ class MetalLMTUI(App[None]):
             self._add_message(
                 "system",
                 "Commands: /reset, /system <prompt>, /temp <f>, /max-tokens <n>, "
-                "/top-p <f>, /top-k <n>, /export <path.jsonl>, /quit",
+                "/top-p <f>, /min-p <f>, /top-k <n>, /export <path.jsonl>, /quit",
             )
         elif cmd == "/reset":
             self.action_reset_session()
@@ -427,27 +460,52 @@ class MetalLMTUI(App[None]):
             self.system_prompt = arg
             self.action_reset_session()
             self._add_message("system", f"System prompt updated: {arg or '(empty)'}")
-        elif cmd == "/temp" and arg:
-            self.opts.temperature = float(arg)
-            self._add_message("system", f"temperature = {self.opts.temperature}")
-            self._refresh_idle_telemetry()
-        elif cmd == "/max-tokens" and arg:
-            self.opts.max_tokens = int(arg)
-            self._add_message("system", f"max_tokens = {self.opts.max_tokens}")
-            self._refresh_idle_telemetry()
-        elif cmd == "/top-p" and arg:
-            self.opts.top_p = float(arg)
-            self._add_message("system", f"top_p = {self.opts.top_p}")
-            self._refresh_idle_telemetry()
-        elif cmd == "/top-k" and arg:
-            self.opts.top_k = int(arg)
-            self._add_message("system", f"top_k = {self.opts.top_k}")
-            self._refresh_idle_telemetry()
+        elif cmd in ("/temp", "/max-tokens", "/top-p", "/min-p", "/top-k"):
+            if not arg:
+                self._add_message("system", f"Usage: {cmd} <number>")
+                return
+            try:
+                if cmd == "/temp":
+                    val = float(arg)
+                    if not math.isfinite(val) or val < 0.0:
+                        raise ValueError("must be finite and >= 0")
+                    self.opts.temperature = val
+                    self._add_message("system", f"temperature = {self.opts.temperature}")
+                elif cmd == "/max-tokens":
+                    ival = int(arg)
+                    if ival < 1:
+                        raise ValueError("must be >= 1")
+                    self.opts.max_tokens = ival
+                    self._add_message("system", f"max_tokens = {self.opts.max_tokens}")
+                elif cmd == "/top-p":
+                    val = float(arg)
+                    if not math.isfinite(val) or val <= 0.0 or val > 1.0:
+                        raise ValueError("must be in (0, 1]")
+                    self.opts.top_p = val
+                    self._add_message("system", f"top_p = {self.opts.top_p}")
+                elif cmd == "/min-p":
+                    val = float(arg)
+                    if not math.isfinite(val) or val < 0.0 or val >= 1.0:
+                        raise ValueError("must be in [0, 1)")
+                    self.opts.min_p = val
+                    self._add_message("system", f"min_p = {self.opts.min_p}")
+                elif cmd == "/top-k":
+                    ival = int(arg)
+                    if ival < 0:
+                        raise ValueError("must be >= 0")
+                    self.opts.top_k = ival
+                    self._add_message("system", f"top_k = {self.opts.top_k}")
+                self._refresh_idle_telemetry()
+            except ValueError:
+                self._add_message("system", f"Invalid numeric argument for {cmd}: {arg}")
         elif cmd == "/export":
             if self.recorder is not None:
                 path = Path(arg) if arg else (self.telemetry_log or Path("metal_lm_telemetry.jsonl"))
-                n = self.recorder.export_jsonl(path)
-                self._add_message("system", f"Exported {n} telemetry events to {path}")
+                try:
+                    n = self.recorder.export_jsonl(path)
+                    self._add_message("system", f"Exported {n} telemetry events to {path}")
+                except OSError as exc:
+                    self._add_message("system", f"Export failed: {exc}")
         else:
             self._add_message("system", f"Unknown command: {cmd} (try /help)")
 
@@ -459,19 +517,9 @@ class MetalLMTUI(App[None]):
 
         self._generating = True
         self._cancel_event.clear()
+        self._gen_done_event.clear()
 
-        prompt = self.engine.format_chat(self.history, add_generation_prompt=True)
-        turn_opts = GenOptions(
-            max_tokens=self.opts.max_tokens,
-            temperature=self.opts.temperature,
-            top_k=self.opts.top_k,
-            top_p=self.opts.top_p,
-            repeat_penalty=self.opts.repeat_penalty,
-            repeat_last_n=self.opts.repeat_last_n,
-            seed=self.opts.seed + self._turn_counter,
-            skip_special_tokens=True,
-        )
-
+        prompt_pushed = len(self.history) > 0 and self.history[-1].role == "user"
         last_ui_refresh = 0.0
         latest_snap: TelemetrySnapshot | None = None
 
@@ -480,7 +528,8 @@ class MetalLMTUI(App[None]):
             self.query_one("#transcript", VerticalScroll).scroll_end(animate=False)
 
         def _push_telemetry(snap: TelemetrySnapshot, status: str, stop_reason: str = "") -> None:
-            assert self.recorder is not None
+            if self.recorder is None:
+                return
             self.query_one("#telemetry-pane", TelemetryPanel).update_snapshot(
                 snap, self.recorder, self.opts, status=status, last_stop=stop_reason
             )
@@ -494,7 +543,8 @@ class MetalLMTUI(App[None]):
 
         def _on_telemetry(snap: TelemetrySnapshot) -> None:
             nonlocal last_ui_refresh, latest_snap
-            assert self.recorder is not None
+            if self.recorder is None:
+                return
             event_name = "prefill" if snap.token_index == 0 else "decode"
             self.recorder.record(snap, event=event_name)
             latest_snap = snap
@@ -504,6 +554,18 @@ class MetalLMTUI(App[None]):
                 self.call_from_thread(_push_telemetry, snap, "GENERATING", "")
 
         try:
+            prompt = self.engine.format_chat(self.history, add_generation_prompt=True)
+            turn_opts = GenOptions(
+                max_tokens=self.opts.max_tokens,
+                temperature=self.opts.temperature,
+                top_k=self.opts.top_k,
+                top_p=self.opts.top_p,
+                min_p=self.opts.min_p,
+                repeat_penalty=self.opts.repeat_penalty,
+                repeat_last_n=self.opts.repeat_last_n,
+                seed=self.opts.seed + self._turn_counter,
+                skip_special_tokens=True,
+            )
             reply, stats = self.session.generate(
                 prompt,
                 options=turn_opts,
@@ -514,22 +576,27 @@ class MetalLMTUI(App[None]):
             self._turn_counter += 1
             self._last_stop = stats.stop_reason
             final_snap = latest_snap or self.session.telemetry()
-            self.call_from_thread(_push_telemetry, final_snap, "IDLE", stats.stop_reason)
-        except MetalLMError as exc:
-            self.history.pop()
-            self.call_from_thread(self._add_message, "system", f"Error: {exc}")
+            if not self._cancel_event.is_set():
+                self.call_from_thread(_push_telemetry, final_snap, "IDLE", stats.stop_reason)
+        except Exception as exc:
+            if prompt_pushed and self.history and self.history[-1].role == "user":
+                self.history.pop()
+            if not self._cancel_event.is_set():
+                self.call_from_thread(self._add_message, "system", f"Error: {exc}")
         finally:
             self._generating = False
+            self._gen_done_event.set()
 
 
 def run_tui(
     model_dir: Path,
-    system_prompt: str = "You are a helpful assistant.",
+    system_prompt: str = DEFAULT_SYSTEM_PROMPT,
     max_tokens: int = 512,
     max_ctx: int = 4096,
     temperature: float = 0.7,
     top_k: int = 40,
     top_p: float = 0.9,
+    min_p: float = 0.0,
     repeat_penalty: float = 1.05,
     seed: int = 42,
     telemetry_log: Path | None = None,
@@ -542,6 +609,7 @@ def run_tui(
         temperature=temperature,
         top_k=top_k,
         top_p=top_p,
+        min_p=min_p,
         repeat_penalty=repeat_penalty,
         seed=seed,
         telemetry_log=telemetry_log,

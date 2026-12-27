@@ -30,6 +30,7 @@ set(METAL_LM_SHADER_FILES
   "${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/bench.metal"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/transformer.metal"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/quant.metal"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/inkling2.metal"
 )
 
 set(METAL_LM_GENERATED_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated")
@@ -59,6 +60,7 @@ add_library(metal_lm_core STATIC
   src/model/kv_cache.cpp
   src/model/sampler.cpp
   src/model/transformer.cpp
+  src/model/inkling2_model.cpp
   src/model/engine.cpp
 )
 
@@ -84,6 +86,8 @@ target_link_libraries(metal_lm_core
     "-framework Metal"
     "-framework Foundation"
     "-framework CoreFoundation"
+    "-framework ImageIO"
+    "-framework CoreGraphics"
   PRIVATE
     yyjson
 )
@@ -96,8 +100,11 @@ set_target_properties(metal_lm_shared PROPERTIES
   OUTPUT_NAME "metal_lm"
   CXX_VISIBILITY_PRESET hidden
 )
-target_include_directories(metal_lm_shared PUBLIC
-  "${CMAKE_CURRENT_SOURCE_DIR}/include"
+target_include_directories(metal_lm_shared
+  PUBLIC
+    "${CMAKE_CURRENT_SOURCE_DIR}/include"
+  PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
 )
 target_compile_options(metal_lm_shared PRIVATE -Wall -Wextra -Wpedantic)
 target_link_libraries(metal_lm_shared PRIVATE metal_lm_core)
@@ -179,3 +186,23 @@ target_include_directories(metal_lm_phase5_tests PRIVATE
 target_compile_options(metal_lm_phase5_tests PRIVATE -Wall -Wextra -Wpedantic)
 target_link_libraries(metal_lm_phase5_tests PRIVATE metal_lm_core metal_lm_shared)
 add_test(NAME metal_lm_phase5_tests COMMAND metal_lm_phase5_tests WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+
+add_executable(metal_lm_production_tests
+  tests/test_production.cpp
+)
+target_include_directories(metal_lm_production_tests PRIVATE
+  "${CMAKE_CURRENT_SOURCE_DIR}/src"
+)
+target_compile_options(metal_lm_production_tests PRIVATE -Wall -Wextra -Wpedantic)
+target_link_libraries(metal_lm_production_tests PRIVATE metal_lm_core metal_lm_shared)
+add_test(NAME metal_lm_production_tests COMMAND metal_lm_production_tests WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+
+add_executable(metal_lm_inkling2_tests
+  tests/test_inkling2.cpp
+)
+target_include_directories(metal_lm_inkling2_tests PRIVATE
+  "${CMAKE_CURRENT_SOURCE_DIR}/src"
+)
+target_compile_options(metal_lm_inkling2_tests PRIVATE -Wall -Wextra -Wpedantic)
+target_link_libraries(metal_lm_inkling2_tests PRIVATE metal_lm_core)
+add_test(NAME metal_lm_inkling2_tests COMMAND metal_lm_inkling2_tests WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")

@@ -1,5 +1,16 @@
 """metal-lm Python bindings and CLI."""
 
+from .catalog import (
+    CURATED_CATALOG,
+    CatalogModel,
+    HardwareProfile,
+    ModelRecommendation,
+    VALID_TASKS,
+    detect_hardware_profile,
+    evaluate_catalog_model,
+    recommend_models,
+    search_hub_compatible_models,
+)
 from .decision import (
     DecisionConfig,
     PreparedQuestion,
@@ -14,12 +25,14 @@ from .hub import (
     get_models_dir,
     list_local_models,
     pull_model,
+    remove_local_model,
     resolve_model_path,
     resolve_output_model_path,
 )
 from .native import (
     BenchResult,
     ChatMessage,
+    DeviceInfo,
     Engine,
     EngineInfo,
     GenOptions,
@@ -28,6 +41,8 @@ from .native import (
     Session,
     MetalLMError,
     TelemetrySnapshot,
+    find_library_path,
+    get_device_info,
     quantize_model,
 )
 from .server import create_app
@@ -36,14 +51,19 @@ from .tools import ParsedToolCall, ToolCallStreamParser, format_openai_messages
 
 __all__ = [
     "BenchResult",
+    "CURATED_CATALOG",
+    "CatalogModel",
     "ChatMessage",
     "DecisionConfig",
+    "DeviceInfo",
     "Engine",
     "EngineInfo",
     "GenOptions",
     "GenStats",
+    "HardwareProfile",
     "LocalModelInfo",
     "MetalLMError",
+    "ModelRecommendation",
     "ParsedToolCall",
     "PreparedQuestion",
     "PullResult",
@@ -53,15 +73,23 @@ __all__ = [
     "TelemetryRecorder",
     "TelemetrySnapshot",
     "ToolCallStreamParser",
+    "VALID_TASKS",
     "check_config_compatibility",
     "create_app",
+    "detect_hardware_profile",
+    "evaluate_catalog_model",
     "evaluate_decisions",
+    "find_library_path",
     "format_openai_messages",
+    "get_device_info",
     "get_models_dir",
     "list_local_models",
     "prepare_decision_questions",
     "pull_model",
     "quantize_model",
+    "recommend_models",
+    "remove_local_model",
     "resolve_model_path",
     "resolve_output_model_path",
+    "search_hub_compatible_models",
 ]

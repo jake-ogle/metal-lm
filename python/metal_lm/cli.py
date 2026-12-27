@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 import json
+import math
+import os
+import platform
+import shutil
 import sys
 from pathlib import Path
 from typing import Annotated, Optional
@@ -12,12 +16,20 @@ from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
 
+from .catalog import (
+    VALID_TASKS,
+    detect_hardware_profile,
+    recommend_models,
+    search_hub_compatible_models,
+)
 from .decision import DecisionConfig, evaluate_decisions
 from .hub import (
+    SUPPORTED_MODEL_TYPES,
     default_model_dir,
     get_models_dir,
     list_local_models,
     pull_model,
+    remove_local_model,
     resolve_model_path,
     resolve_output_model_path,
 )
@@ -27,11 +39,15 @@ from .native import (
     EngineInfo,
     GenOptions,
     GenStats,
+    ImageInput,
     MetalLMError,
     TelemetrySnapshot,
+    find_library_path,
+    get_device_info,
     quantize_model,
 )
 from .telemetry import TelemetryRecorder
+from .tools import DEFAULT_SYSTEM_PROMPT, IMAGE_PLACEHOLDER_TOKEN, format_openai_messages_mm
 
 app = typer.Typer(
     name="metal-lm",
@@ -77,6 +93,39 @@ def _load_or_exit(model_dir: Path) -> Engine:
         raise typer.Exit(code=1) from exc
 
 
+def _validate_gen_args(
+    *,
+    max_tokens: int,
+    max_ctx: int,
+    temp: float,
+    top_k: int,
+    top_p: float,
+    min_p: float,
+    repeat_penalty: float,
+) -> None:
+    if max_tokens < 1:
+        err_console.print("[bold red]Error:[/bold red] --max-tokens must be >= 1.")
+        raise typer.Exit(code=1)
+    if max_ctx < 1:
+        err_console.print("[bold red]Error:[/bold red] --max-ctx must be >= 1.")
+        raise typer.Exit(code=1)
+    if not math.isfinite(temp) or temp < 0.0:
+        err_console.print("[bold red]Error:[/bold red] --temp must be finite and >= 0.")
+        raise typer.Exit(code=1)
+    if top_k < 0:
+        err_console.print("[bold red]Error:[/bold red] --top-k must be >= 0.")
+        raise typer.Exit(code=1)
+    if not math.isfinite(top_p) or top_p <= 0.0 or top_p > 1.0:
+        err_console.print("[bold red]Error:[/bold red] --top-p must be in (0, 1].")
+        raise typer.Exit(code=1)
+    if not math.isfinite(min_p) or min_p < 0.0 or min_p >= 1.0:
+        err_console.print("[bold red]Error:[/bold red] --min-p must be in [0, 1).")
+        raise typer.Exit(code=1)
+    if not math.isfinite(repeat_penalty) or repeat_penalty <= 0.0:
+        err_console.print("[bold red]Error:[/bold red] --repeat-penalty must be > 0.")
+        raise typer.Exit(code=1)
+
+
 @app.command()
 def info(
     model: Annotated[str, typer.Argument(help="Model name in ~/.metal-lm/models or path to directory")],
@@ -111,6 +160,8 @@ def info(
         )
         table.add_row("Vocab Size", f"{i.vocab_size:,}")
         table.add_row("Max Context", f"{i.max_position_embeddings:,} tokens")
+        if i.has_vision:
+            table.add_row("Vision", "Enabled (BF16 ViT)")
         table.add_row("Weights (mmap)", f"{i.weight_mb:.1f} MB ({i.weight_bytes:,} bytes)")
         table.add_row("Zero-Copy Load", f"{i.load_ms:.1f} ms")
         out_console.print(table)
@@ -123,10 +174,14 @@ def run(
         Optional[str],
         typer.Option("--prompt", "-p", help="Prompt text (or pipe via stdin)"),
     ] = None,
+    image: Annotated[
+        Optional[list[Path]],
+        typer.Option("--image", "-i", help="Image file path for vision models (may be repeated)"),
+    ] = None,
     system: Annotated[
         str,
         typer.Option("--system", "-s", help="System prompt (ignored with --raw)"),
-    ] = "You are a helpful assistant.",
+    ] = DEFAULT_SYSTEM_PROMPT,
     raw: Annotated[
         bool,
         typer.Option("--raw", help="Pass prompt verbatim without chat template"),
@@ -151,6 +206,10 @@ def run(
         float,
         typer.Option("--top-p", help="Top-P nucleus sampling"),
     ] = 0.95,
+    min_p: Annotated[
+        float,
+        typer.Option("--min-p", help="Min-P sampling cutoff (0.0 = disabled)"),
+    ] = 0.0,
     repeat_penalty: Annotated[
         float,
         typer.Option("--repeat-penalty", help="Repetition penalty (1.0 = off)"),
@@ -173,17 +232,46 @@ def run(
     ] = None,
 ) -> None:
     """Run single-shot streaming inference on a prompt."""
+    _validate_gen_args(
+        max_tokens=max_tokens,
+        max_ctx=max_ctx,
+        temp=temp,
+        top_k=top_k,
+        top_p=top_p,
+        min_p=min_p,
+        repeat_penalty=repeat_penalty,
+    )
+    image_inputs: list[ImageInput] = []
+    for img_path in image or ():
+        expanded = img_path.expanduser()
+        if not expanded.is_file():
+            err_console.print(f"[bold red]Error:[/bold red] Image file not found: {expanded}")
+            raise typer.Exit(code=1)
+        image_inputs.append(ImageInput(path=expanded))
+
     if prompt is None:
         if not sys.stdin.isatty():
             prompt = sys.stdin.read().strip()
-        if not prompt:
-            err_console.print("[bold red]Error:[/bold red] Provide --prompt/-p or pipe text via stdin.")
+        if prompt is None:
+            prompt = ""
+        if not prompt and not image_inputs:
+            err_console.print("[bold red]Error:[/bold red] Provide --prompt/-p, --image/-i, or pipe text via stdin.")
             raise typer.Exit(code=1)
 
     model_dir = _resolve_or_exit(model)
     with _load_or_exit(model_dir) as engine:
-        with engine.create_session(max_ctx=max_ctx) as session:
-            i = engine.info
+        i = engine.info
+        if image_inputs and not i.has_vision:
+            err_console.print(
+                f"[bold red]Error:[/bold red] Model '{model_dir.name}' does not support image inputs."
+            )
+            raise typer.Exit(code=1)
+        try:
+            sess = engine.create_session(max_ctx=max_ctx)
+        except MetalLMError as exc:
+            err_console.print(f"[bold red]Error:[/bold red] {exc}")
+            raise typer.Exit(code=1) from exc
+        with sess as session:
             if not no_stats:
                 err_console.print(
                     f"[dim][metal-lm] {i.device_name} | {i.model_type} "
@@ -192,32 +280,83 @@ def run(
                     f"KV {session.kv_bytes / (1024 * 1024):.1f} MB[/dim]"
                 )
 
-            if raw:
-                full_prompt = prompt
-            else:
-                msgs: list[ChatMessage] = []
-                if system:
-                    msgs.append(ChatMessage("system", system))
-                msgs.append(ChatMessage("user", prompt))
-                full_prompt = engine.format_chat(msgs, add_generation_prompt=True)
+            try:
+                if raw:
+                    full_prompt = prompt
+                    if (
+                        image_inputs
+                        and IMAGE_PLACEHOLDER_TOKEN not in full_prompt
+                        and "<|unused_200054|>" not in full_prompt
+                    ):
+                        full_prompt = (IMAGE_PLACEHOLDER_TOKEN * len(image_inputs)) + full_prompt
+                elif image_inputs:
+                    if i.chat_template == "inkling2":
+                        user_parts: list[str] = []
+                        if system:
+                            user_parts.append(
+                                f"<|message_system|><|content_text|>{system}<|end_message|>"
+                            )
+                        user_parts.append(
+                            "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|>"
+                        )
+                        for _ in image_inputs:
+                            user_parts.append(
+                                f"<|message_user|>{IMAGE_PLACEHOLDER_TOKEN}<|end_message|>"
+                            )
+                        if prompt:
+                            user_parts.append(
+                                f"<|message_user|><|content_text|>{prompt}<|end_message|>"
+                            )
+                        user_parts.append("<|message_model|>")
+                        full_prompt = "".join(user_parts)
+                    else:
+                        placeholder = IMAGE_PLACEHOLDER_TOKEN * len(image_inputs)
+                        msgs = []
+                        if system:
+                            msgs.append(ChatMessage("system", system))
+                        msgs.append(ChatMessage("user", f"{placeholder}{prompt}"))
+                        full_prompt = engine.format_chat(msgs, add_generation_prompt=True)
+                else:
+                    msgs = []
+                    if system:
+                        msgs.append(ChatMessage("system", system))
+                    msgs.append(ChatMessage("user", prompt))
+                    full_prompt = engine.format_chat(msgs, add_generation_prompt=True)
+            except MetalLMError as exc:
+                err_console.print(f"[bold red]Error:[/bold red] {exc}")
+                raise typer.Exit(code=1) from exc
 
             opts = GenOptions(
                 max_tokens=max_tokens,
                 temperature=temp,
                 top_k=top_k,
                 top_p=top_p,
+                min_p=min_p,
                 repeat_penalty=repeat_penalty,
                 seed=seed,
                 stop_sequences=list(stop) if stop else [],
             )
 
+            broken_pipe = False
+
             def _stream(chunk: str, _tok_id: int) -> bool:
+                nonlocal broken_pipe
                 if chunk:
-                    sys.stdout.write(chunk)
-                    sys.stdout.flush()
+                    try:
+                        sys.stdout.write(chunk)
+                        sys.stdout.flush()
+                    except BrokenPipeError:
+                        broken_pipe = True
+                        return False
                 return True
 
-            recorder = TelemetryRecorder(i, log_path=telemetry_log) if telemetry_log else None
+            recorder: TelemetryRecorder | None = None
+            if telemetry_log is not None:
+                try:
+                    recorder = TelemetryRecorder(i, log_path=telemetry_log)
+                except OSError as exc:
+                    err_console.print(f"[bold red]Error opening telemetry log:[/bold red] {exc}")
+                    raise typer.Exit(code=1) from exc
 
             def _on_tel(snap: TelemetrySnapshot) -> None:
                 if recorder is not None:
@@ -229,14 +368,22 @@ def run(
                     options=opts,
                     on_token=_stream,
                     on_telemetry=_on_tel if recorder is not None else None,
+                    images=image_inputs or None,
                 )
+            except MetalLMError as exc:
+                err_console.print(f"\n[bold red]Error:[/bold red] {exc}")
+                raise typer.Exit(code=1) from exc
             finally:
                 if recorder is not None:
                     recorder.close()
-            sys.stdout.write("\n")
-            sys.stdout.flush()
+            if not broken_pipe:
+                try:
+                    sys.stdout.write("\n")
+                    sys.stdout.flush()
+                except BrokenPipeError:
+                    pass
 
-            if not no_stats:
+            if not no_stats and not broken_pipe:
                 err_console.print(_format_stats_line(i, stats))
 
 
@@ -246,7 +393,11 @@ def chat(
     system: Annotated[
         str,
         typer.Option("--system", "-s", help="System prompt"),
-    ] = "You are a helpful assistant.",
+    ] = DEFAULT_SYSTEM_PROMPT,
+    image: Annotated[
+        Optional[list[Path]],
+        typer.Option("--image", "-i", help="Attach image(s) to the first user turn"),
+    ] = None,
     max_tokens: Annotated[
         int,
         typer.Option("--max-tokens", "-n", help="Max tokens per assistant reply"),
@@ -267,6 +418,10 @@ def chat(
         float,
         typer.Option("--top-p", help="Top-P nucleus sampling"),
     ] = 0.9,
+    min_p: Annotated[
+        float,
+        typer.Option("--min-p", help="Min-P sampling cutoff (0.0 = disabled)"),
+    ] = 0.0,
     repeat_penalty: Annotated[
         float,
         typer.Option("--repeat-penalty", help="Repetition penalty"),
@@ -281,18 +436,52 @@ def chat(
     ] = None,
 ) -> None:
     """Interactive multi-turn chat REPL with automatic KV-cache prefix reuse."""
+    _validate_gen_args(
+        max_tokens=max_tokens,
+        max_ctx=max_ctx,
+        temp=temp,
+        top_k=top_k,
+        top_p=top_p,
+        min_p=min_p,
+        repeat_penalty=repeat_penalty,
+    )
     model_dir = _resolve_or_exit(model)
+    initial_images: list[ImageInput] = []
+    for img_path in image or ():
+        expanded = img_path.expanduser()
+        if not expanded.is_file():
+            err_console.print(f"[bold red]Error:[/bold red] Image file not found: {expanded}")
+            raise typer.Exit(code=1)
+        initial_images.append(ImageInput(path=expanded))
+
     with _load_or_exit(model_dir) as engine:
-        with engine.create_session(max_ctx=max_ctx) as session:
-            i = engine.info
+        i = engine.info
+        if initial_images and not i.has_vision:
+            err_console.print(
+                f"[bold red]Error:[/bold red] Model '{model_dir.name}' does not support image inputs."
+            )
+            raise typer.Exit(code=1)
+        try:
+            sess = engine.create_session(max_ctx=max_ctx)
+        except MetalLMError as exc:
+            err_console.print(f"[bold red]Error:[/bold red] {exc}")
+            raise typer.Exit(code=1) from exc
+        with sess as session:
             is_tty = sys.stdin.isatty()
-            recorder = TelemetryRecorder(i, log_path=telemetry_log) if telemetry_log else None
+            recorder: TelemetryRecorder | None = None
+            if telemetry_log is not None:
+                try:
+                    recorder = TelemetryRecorder(i, log_path=telemetry_log)
+                except OSError as exc:
+                    err_console.print(f"[bold red]Error opening telemetry log:[/bold red] {exc}")
+                    raise typer.Exit(code=1) from exc
 
             opts = GenOptions(
                 max_tokens=max_tokens,
                 temperature=temp,
                 top_k=top_k,
                 top_p=top_p,
+                min_p=min_p,
                 repeat_penalty=repeat_penalty,
                 seed=seed,
             )
@@ -302,156 +491,230 @@ def chat(
             if sys_prompt:
                 history.append(ChatMessage("system", sys_prompt))
 
+            pending_images: list[ImageInput] = list(initial_images)
             last_stats: GenStats | None = None
             total_turns = 0
             total_cached_hits = 0
             total_prompt_toks = 0
 
+            vision_hint = ", /image <path>" if i.has_vision else ""
             err_console.print(
                 Panel.fit(
                     f"[bold]{model_dir.name}[/bold] on [cyan]{i.device_name}[/cyan]\n"
                     f"{i.model_type} ({i.num_hidden_layers}L, {i.dtype}, template={i.chat_template}) | "
                     f"weights {i.weight_mb:.1f} MB | KV {session.kv_bytes / (1024 * 1024):.1f} MB ({max_ctx} ctx)\n"
-                    f"[dim]Commands: /help, /reset, /stats, /system <text>, /temp <f>, /max-tokens <n>, /quit | Ctrl+C cancels reply[/dim]",
+                    f"[dim]Commands: /help, /reset, /stats, /system <text>, /temp <f>, /max-tokens <n>{vision_hint}, /quit | Ctrl+C cancels reply[/dim]",
                     title="metal-lm chat",
                     border_style="cyan",
                 )
             )
 
-            while True:
-                try:
-                    if is_tty:
-                        err_console.print("\n[bold green]you>[/bold green] ", end="")
-                        user_input = input()
-                    else:
-                        line = sys.stdin.readline()
-                        if not line:
-                            break
-                        user_input = line.rstrip("\r\n")
-                except (EOFError, KeyboardInterrupt):
-                    err_console.print("\n[dim]Bye.[/dim]")
-                    break
-
-                text = user_input.strip()
-                if not text:
-                    continue
-
-                if text.startswith("/"):
-                    parts = text.split(maxsplit=1)
-                    cmd = parts[0].lower()
-                    arg = parts[1].strip() if len(parts) > 1 else ""
-
-                    if cmd in ("/quit", "/exit", "/q"):
-                        err_console.print("[dim]Bye.[/dim]")
+            def _run_chat_loop() -> None:
+                nonlocal sys_prompt, history, pending_images, last_stats, total_turns, total_cached_hits, total_prompt_toks
+                while True:
+                    try:
+                        if is_tty:
+                            err_console.print("\n[bold green]you>[/bold green] ", end="")
+                            user_input = input()
+                        else:
+                            line = sys.stdin.readline()
+                            if not line:
+                                break
+                            user_input = line.rstrip("\r\n")
+                    except (EOFError, KeyboardInterrupt):
+                        err_console.print("\n[dim]Bye.[/dim]")
                         break
-                    elif cmd == "/help":
-                        err_console.print(
-                            "[cyan]/reset[/cyan]            Clear history and KV cache\n"
-                            "[cyan]/stats[/cyan]            Show KV cache & session stats\n"
-                            "[cyan]/system <prompt>[/cyan]  Change system prompt (resets KV cache)\n"
-                            "[cyan]/temp <float>[/cyan]     Set sampling temperature (0 = greedy)\n"
-                            "[cyan]/max-tokens <n>[/cyan]   Set max tokens per reply\n"
-                            "[cyan]/top-p <float>[/cyan]    Set top-p nucleus threshold\n"
-                            "[cyan]/top-k <n>[/cyan]        Set top-k cutoff\n"
-                            "[cyan]/quit[/cyan]             Exit chat"
-                        )
-                    elif cmd == "/reset":
-                        session.reset()
-                        history = [ChatMessage("system", sys_prompt)] if sys_prompt else []
-                        last_stats = None
-                        err_console.print("[yellow]Conversation and KV cache reset.[/yellow]")
-                    elif cmd == "/system":
-                        sys_prompt = arg
-                        session.reset()
-                        history = [ChatMessage("system", sys_prompt)] if sys_prompt else []
-                        err_console.print(
-                            f"[yellow]System prompt updated and KV cache reset.[/yellow]"
-                        )
-                    elif cmd == "/temp" and arg:
-                        opts.temperature = float(arg)
-                        err_console.print(f"[dim]temperature = {opts.temperature}[/dim]")
-                    elif cmd == "/max-tokens" and arg:
-                        opts.max_tokens = int(arg)
-                        err_console.print(f"[dim]max_tokens = {opts.max_tokens}[/dim]")
-                    elif cmd == "/top-p" and arg:
-                        opts.top_p = float(arg)
-                        err_console.print(f"[dim]top_p = {opts.top_p}[/dim]")
-                    elif cmd == "/top-k" and arg:
-                        opts.top_k = int(arg)
-                        err_console.print(f"[dim]top_k = {opts.top_k}[/dim]")
-                    elif cmd == "/stats":
-                        used = session.cached_tokens
-                        pct = 100.0 * used / max(1, session.max_ctx)
-                        hit_pct = (
-                            100.0 * total_cached_hits / total_prompt_toks
-                            if total_prompt_toks > 0
-                            else 0.0
-                        )
-                        err_console.print(
-                            f"[cyan]turns={total_turns} | kv_used={used}/{session.max_ctx} ({pct:.1f}%) | "
-                            f"prefix_reuse={total_cached_hits}/{total_prompt_toks} tok ({hit_pct:.1f}%)[/cyan]"
-                        )
-                        if last_stats is not None:
-                            err_console.print(_format_stats_line(i, last_stats))
+
+                    text = user_input.strip()
+                    if not text:
+                        continue
+
+                    if text.startswith("/"):
+                        parts = text.split(maxsplit=1)
+                        cmd = parts[0].lower()
+                        arg = parts[1].strip() if len(parts) > 1 else ""
+
+                        if cmd in ("/quit", "/exit", "/q"):
+                            err_console.print("[dim]Bye.[/dim]")
+                            break
+                        elif cmd == "/help":
+                            err_console.print(
+                                "[cyan]/reset[/cyan]            Clear history and KV cache\n"
+                                "[cyan]/stats[/cyan]            Show KV cache & session stats\n"
+                                "[cyan]/system <prompt>[/cyan]  Change system prompt (resets KV cache)\n"
+                                "[cyan]/temp <float>[/cyan]     Set sampling temperature (0 = greedy)\n"
+                                "[cyan]/max-tokens <n>[/cyan]   Set max tokens per reply\n"
+                                "[cyan]/top-p <float>[/cyan]    Set top-p nucleus threshold\n"
+                                "[cyan]/min-p <float>[/cyan]    Set min-p cutoff (0 = disabled)\n"
+                                "[cyan]/top-k <n>[/cyan]        Set top-k cutoff\n"
+                                "[cyan]/image <path>[/cyan]     Attach image to the next user turn\n"
+                                "[cyan]/quit[/cyan]             Exit chat"
+                            )
+                        elif cmd == "/image":
+                            if not i.has_vision:
+                                err_console.print("[red]This model does not support image inputs.[/red]")
+                                continue
+                            if not arg:
+                                err_console.print("[red]Usage:[/red] /image <path>")
+                                continue
+                            expanded = Path(arg).expanduser()
+                            if not expanded.is_file():
+                                err_console.print(f"[red]Image file not found:[/red] {expanded}")
+                                continue
+                            pending_images.append(ImageInput(path=expanded))
+                            err_console.print(
+                                f"[dim]Attached {expanded.name} ({len(pending_images)} pending image(s) for next turn).[/dim]"
+                            )
+                        elif cmd == "/reset":
+                            session.reset()
+                            history = [ChatMessage("system", sys_prompt)] if sys_prompt else []
+                            pending_images.clear()
+                            last_stats = None
+                            err_console.print("[yellow]Conversation and KV cache reset.[/yellow]")
+                        elif cmd == "/system":
+                            sys_prompt = arg
+                            session.reset()
+                            history = [ChatMessage("system", sys_prompt)] if sys_prompt else []
+                            err_console.print(
+                                "[yellow]System prompt updated and KV cache reset.[/yellow]"
+                            )
+                        elif cmd in ("/temp", "/max-tokens", "/top-p", "/min-p", "/top-k"):
+                            if not arg:
+                                err_console.print(f"[red]Usage:[/red] {cmd} <number>")
+                                continue
+                            try:
+                                if cmd == "/temp":
+                                    val = float(arg)
+                                    if not math.isfinite(val) or val < 0.0:
+                                        raise ValueError("must be finite and >= 0")
+                                    opts.temperature = val
+                                    err_console.print(f"[dim]temperature = {opts.temperature}[/dim]")
+                                elif cmd == "/max-tokens":
+                                    ival = int(arg)
+                                    if ival < 1:
+                                        raise ValueError("must be >= 1")
+                                    opts.max_tokens = ival
+                                    err_console.print(f"[dim]max_tokens = {opts.max_tokens}[/dim]")
+                                elif cmd == "/top-p":
+                                    val = float(arg)
+                                    if not math.isfinite(val) or val <= 0.0 or val > 1.0:
+                                        raise ValueError("must be in (0, 1]")
+                                    opts.top_p = val
+                                    err_console.print(f"[dim]top_p = {opts.top_p}[/dim]")
+                                elif cmd == "/min-p":
+                                    val = float(arg)
+                                    if not math.isfinite(val) or val < 0.0 or val >= 1.0:
+                                        raise ValueError("must be in [0, 1)")
+                                    opts.min_p = val
+                                    err_console.print(f"[dim]min_p = {opts.min_p}[/dim]")
+                                elif cmd == "/top-k":
+                                    ival = int(arg)
+                                    if ival < 0:
+                                        raise ValueError("must be >= 0")
+                                    opts.top_k = ival
+                                    err_console.print(f"[dim]top_k = {opts.top_k}[/dim]")
+                            except ValueError:
+                                err_console.print(
+                                    f"[red]Invalid numeric argument for {cmd}:[/red] {arg}"
+                                )
+                        elif cmd == "/stats":
+                            used = session.cached_tokens
+                            pct = 100.0 * used / max(1, session.max_ctx)
+                            hit_pct = (
+                                100.0 * total_cached_hits / total_prompt_toks
+                                if total_prompt_toks > 0
+                                else 0.0
+                            )
+                            err_console.print(
+                                f"[cyan]turns={total_turns} | kv_used={used}/{session.max_ctx} ({pct:.1f}%) | "
+                                f"prefix_reuse={total_cached_hits}/{total_prompt_toks} tok ({hit_pct:.1f}%)[/cyan]"
+                            )
+                            if last_stats is not None:
+                                err_console.print(_format_stats_line(i, last_stats))
+                        else:
+                            err_console.print(f"[red]Unknown command:[/red] {cmd} (try /help)")
+                        continue
+
+                    turn_images = list(pending_images)
+                    pending_images.clear()
+                    if turn_images and i.chat_template == "inkling2":
+                        user_parts = [
+                            f"<|message_user|>{IMAGE_PLACEHOLDER_TOKEN}<|end_message|>"
+                            for _ in turn_images
+                        ]
+                        user_parts.append(f"<|message_user|><|content_text|>{text}<|end_message|>")
+                        base_prompt = engine.format_chat(history, add_generation_prompt=False)
+                        prompt = base_prompt + "".join(user_parts) + "<|message_model|>"
+                        history.append(ChatMessage("user", text))
+                    elif turn_images:
+                        history.append(ChatMessage("user", (IMAGE_PLACEHOLDER_TOKEN * len(turn_images)) + text))
+                        prompt = engine.format_chat(history, add_generation_prompt=True)
                     else:
-                        err_console.print(f"[red]Unknown command:[/red] {cmd} (try /help)")
-                    continue
+                        history.append(ChatMessage("user", text))
+                        prompt = engine.format_chat(history, add_generation_prompt=True)
 
-                history.append(ChatMessage("user", text))
-                prompt = engine.format_chat(history, add_generation_prompt=True)
+                    if is_tty:
+                        err_console.print("[bold blue]metal-lm>[/bold blue] ", end="")
 
-                if is_tty:
-                    err_console.print("[bold blue]metal-lm>[/bold blue] ", end="")
-
-                # Advance PRNG seed per turn when sampling so replies vary naturally
-                turn_opts = GenOptions(
-                    max_tokens=opts.max_tokens,
-                    temperature=opts.temperature,
-                    top_k=opts.top_k,
-                    top_p=opts.top_p,
-                    repeat_penalty=opts.repeat_penalty,
-                    repeat_last_n=opts.repeat_last_n,
-                    seed=opts.seed + total_turns,
-                    skip_special_tokens=True,
-                )
-
-                def _stream(chunk: str, _tok_id: int) -> bool:
-                    if chunk:
-                        sys.stdout.write(chunk)
-                        sys.stdout.flush()
-                    return True
-
-                def _on_tel(snap: TelemetrySnapshot) -> None:
-                    if recorder is not None:
-                        recorder.record(
-                            snap, event="prefill" if snap.token_index == 0 else "decode"
-                        )
-
-                try:
-                    reply, stats = session.generate(
-                        prompt,
-                        options=turn_opts,
-                        on_token=_stream,
-                        on_telemetry=_on_tel if recorder is not None else None,
+                    # Advance PRNG seed per turn when sampling so replies vary naturally
+                    turn_opts = GenOptions(
+                        max_tokens=opts.max_tokens,
+                        temperature=opts.temperature,
+                        top_k=opts.top_k,
+                        top_p=opts.top_p,
+                        min_p=opts.min_p,
+                        repeat_penalty=opts.repeat_penalty,
+                        repeat_last_n=opts.repeat_last_n,
+                        seed=opts.seed + total_turns,
+                        skip_special_tokens=True,
                     )
-                except MetalLMError as exc:
-                    err_console.print(f"\n[bold red]Error:[/bold red] {exc}")
-                    history.pop()
-                    continue
 
-                sys.stdout.write("\n")
-                sys.stdout.flush()
+                    def _stream(chunk: str, _tok_id: int) -> bool:
+                        if chunk:
+                            sys.stdout.write(chunk)
+                            sys.stdout.flush()
+                        return True
 
-                history.append(ChatMessage("assistant", reply))
-                last_stats = stats
-                total_turns += 1
-                total_cached_hits += stats.cached_prefix_tokens
-                total_prompt_toks += stats.prompt_tokens
+                    def _on_tel(snap: TelemetrySnapshot) -> None:
+                        if recorder is not None:
+                            recorder.record(
+                                snap, event="prefill" if snap.token_index == 0 else "decode"
+                            )
 
-                err_console.print(_format_stats_line(i, stats))
+                    try:
+                        reply, stats = session.generate(
+                            prompt,
+                            options=turn_opts,
+                            on_token=_stream,
+                            on_telemetry=_on_tel if recorder is not None else None,
+                            images=turn_images or None,
+                        )
+                    except MetalLMError as exc:
+                        err_console.print(f"\n[bold red]Error:[/bold red] {exc}")
+                        if "exceeds session max_ctx" in str(exc).lower():
+                            err_console.print(
+                                "[yellow]Hint:[/yellow] Context window full — run [cyan]/reset[/cyan] or restart with a larger [cyan]--max-ctx[/cyan]."
+                            )
+                        history.pop()
+                        pending_images = turn_images + pending_images
+                        continue
 
-            if recorder is not None:
-                recorder.close()
+                    sys.stdout.write("\n")
+                    sys.stdout.flush()
+
+                    history.append(ChatMessage("assistant", reply))
+                    last_stats = stats
+                    total_turns += 1
+                    total_cached_hits += stats.cached_prefix_tokens
+                    total_prompt_toks += stats.prompt_tokens
+
+                    err_console.print(_format_stats_line(i, stats))
+
+            try:
+                _run_chat_loop()
+            finally:
+                if recorder is not None:
+                    recorder.close()
 
 
 @app.command()
@@ -460,7 +723,11 @@ def tui(
     system: Annotated[
         str,
         typer.Option("--system", "-s", help="System prompt"),
-    ] = "You are a helpful assistant.",
+    ] = DEFAULT_SYSTEM_PROMPT,
+    image: Annotated[
+        Optional[list[Path]],
+        typer.Option("--image", "-i", help="Attach image(s) to the first user turn"),
+    ] = None,
     max_tokens: Annotated[
         int,
         typer.Option("--max-tokens", "-n", help="Max tokens per assistant reply"),
@@ -481,6 +748,10 @@ def tui(
         float,
         typer.Option("--top-p", help="Top-P nucleus sampling"),
     ] = 0.9,
+    min_p: Annotated[
+        float,
+        typer.Option("--min-p", help="Min-P sampling cutoff (0.0 = disabled)"),
+    ] = 0.0,
     repeat_penalty: Annotated[
         float,
         typer.Option("--repeat-penalty", help="Repetition penalty"),
@@ -495,6 +766,15 @@ def tui(
     ] = None,
 ) -> None:
     """Launch the interactive full-screen TUI with live Apple Silicon Metal telemetry."""
+    _validate_gen_args(
+        max_tokens=max_tokens,
+        max_ctx=max_ctx,
+        temp=temp,
+        top_k=top_k,
+        top_p=top_p,
+        min_p=min_p,
+        repeat_penalty=repeat_penalty,
+    )
     from .tui import run_tui
 
     model_dir = _resolve_or_exit(model)
@@ -507,6 +787,7 @@ def tui(
             temperature=temp,
             top_k=top_k,
             top_p=top_p,
+            min_p=min_p,
             repeat_penalty=repeat_penalty,
             seed=seed,
             telemetry_log=telemetry_log,
@@ -533,7 +814,20 @@ def bench(
     ] = 2048,
 ) -> None:
     """Run end-to-end Apple Silicon prefill and decode benchmarks."""
-    pp_lengths = [int(x.strip()) for x in pp.split(",") if x.strip()]
+    try:
+        pp_lengths = [int(x.strip()) for x in pp.split(",") if x.strip()]
+    except ValueError as exc:
+        err_console.print(f"[bold red]Error:[/bold red] Invalid --pp value '{pp}' (expected comma-separated positive integers).")
+        raise typer.Exit(code=1) from exc
+    if not pp_lengths or any(p < 1 for p in pp_lengths):
+        err_console.print("[bold red]Error:[/bold red] --pp must contain one or more positive integers.")
+        raise typer.Exit(code=1)
+    if tg < 1:
+        err_console.print("[bold red]Error:[/bold red] --tg must be >= 1.")
+        raise typer.Exit(code=1)
+    if max_ctx < 1:
+        err_console.print("[bold red]Error:[/bold red] --max-ctx must be >= 1.")
+        raise typer.Exit(code=1)
     model_dir = _resolve_or_exit(model)
 
     with _load_or_exit(model_dir) as engine:
@@ -548,43 +842,47 @@ def bench(
         table.add_column("Notes", style="dim")
 
         tg_done = False
-        for idx, pp_len in enumerate(pp_lengths):
-            run_tg = tg if idx == len(pp_lengths) - 1 else 1
-            res = engine.benchmark(pp_tokens=pp_len, tg_tokens=run_tg, max_ctx=max_ctx)
-            table.add_row(
-                f"pp{pp_len}",
-                f"{res.pp_wall_ms:.2f}",
-                f"{res.pp_gpu_ms:.2f}",
-                f"{res.pp_tok_per_s:,.1f} tok/s",
-                "simdgroup_matrix prefill",
-            )
-            if idx == len(pp_lengths) - 1:
-                tg_done = True
+        try:
+            for idx, pp_len in enumerate(pp_lengths):
+                run_tg = tg if idx == len(pp_lengths) - 1 else 1
+                res = engine.benchmark(pp_tokens=pp_len, tg_tokens=run_tg, max_ctx=max_ctx)
                 table.add_row(
-                    f"tg{tg} (sustained)",
+                    f"pp{pp_len}",
+                    f"{res.pp_wall_ms:.2f}",
+                    f"{res.pp_gpu_ms:.2f}",
+                    f"{res.pp_tok_per_s:,.1f} tok/s",
+                    "simdgroup_matrix prefill",
+                )
+                if idx == len(pp_lengths) - 1:
+                    tg_done = True
+                    table.add_row(
+                        f"tg{tg} (sustained)",
+                        f"{res.tg_wall_ms:.2f}",
+                        f"{res.tg_gpu_p50_ms:.2f}/tok",
+                        f"{res.tg_tok_per_s:,.1f} tok/s",
+                        f"p50 BW {res.tg_eff_gbps_p50:.1f} GB/s (min/p50/p90: "
+                        f"{res.tg_gpu_min_ms:.2f}/{res.tg_gpu_p50_ms:.2f}/{res.tg_gpu_p90_ms:.2f} ms)",
+                    )
+                    table.add_row(
+                        f"tg{tg} (peak burst)",
+                        "—",
+                        f"{res.tg_gpu_min_ms:.2f}/tok",
+                        f"{res.tg_peak_tok_per_s:,.1f} tok/s",
+                        f"peak BW {res.tg_eff_gbps_peak:.1f} GB/s",
+                    )
+
+            if not tg_done:
+                res = engine.benchmark(pp_tokens=32, tg_tokens=tg, max_ctx=max_ctx)
+                table.add_row(
+                    f"tg{tg}",
                     f"{res.tg_wall_ms:.2f}",
                     f"{res.tg_gpu_p50_ms:.2f}/tok",
                     f"{res.tg_tok_per_s:,.1f} tok/s",
-                    f"p50 BW {res.tg_eff_gbps_p50:.1f} GB/s (min/p50/p90: "
-                    f"{res.tg_gpu_min_ms:.2f}/{res.tg_gpu_p50_ms:.2f}/{res.tg_gpu_p90_ms:.2f} ms)",
+                    f"peak {res.tg_peak_tok_per_s:,.1f} tok/s ({res.tg_eff_gbps_peak:.1f} GB/s)",
                 )
-                table.add_row(
-                    f"tg{tg} (peak burst)",
-                    "—",
-                    f"{res.tg_gpu_min_ms:.2f}/tok",
-                    f"{res.tg_peak_tok_per_s:,.1f} tok/s",
-                    f"peak BW {res.tg_eff_gbps_peak:.1f} GB/s",
-                )
-
-        if not tg_done:
-            res = engine.benchmark(pp_tokens=32, tg_tokens=tg, max_ctx=max_ctx)
-            table.add_row(
-                f"tg{tg}",
-                f"{res.tg_wall_ms:.2f}",
-                f"{res.tg_gpu_p50_ms:.2f}/tok",
-                f"{res.tg_tok_per_s:,.1f} tok/s",
-                f"peak {res.tg_peak_tok_per_s:,.1f} tok/s ({res.tg_eff_gbps_peak:.1f} GB/s)",
-            )
+        except MetalLMError as exc:
+            err_console.print(f"[bold red]Error:[/bold red] {exc}")
+            raise typer.Exit(code=1) from exc
 
         out_console.print(table)
 
@@ -624,8 +922,22 @@ def quantize(
     """Out-of-core streaming quantizer (O(largest_tensor) RAM) for BF16/FP16 -> MLX Q4/Q8."""
     from rich.progress import BarColumn, Progress, TextColumn, TimeElapsedColumn
 
+    if bits not in (4, 8):
+        err_console.print(f"[bold red]Error:[/bold red] --bits must be 4 or 8 (got {bits}).")
+        raise typer.Exit(code=1)
+    if group_size not in (32, 64, 128):
+        err_console.print(f"[bold red]Error:[/bold red] --group-size must be 32, 64, or 128 (got {group_size}).")
+        raise typer.Exit(code=1)
+    if not math.isfinite(max_shard_gb) or max_shard_gb <= 0.0:
+        err_console.print("[bold red]Error:[/bold red] --max-shard-gb must be finite and > 0.")
+        raise typer.Exit(code=1)
+
     in_path = _resolve_or_exit(input_dir)
-    out_path = resolve_output_model_path(output_dir)
+    try:
+        out_path = resolve_output_model_path(output_dir)
+    except MetalLMError as exc:
+        err_console.print(f"[bold red]Error:[/bold red] {exc}")
+        raise typer.Exit(code=1) from exc
     max_shard_bytes = max(1, int(max_shard_gb * (1024**3)))
     try:
         with Progress(
@@ -729,9 +1041,22 @@ def pull(
     ] = False,
 ) -> None:
     """Download a model from HuggingFace Hub with pre-download compatibility checks."""
-    import shutil
+    if quantize_bits is not None and quantize_bits not in (4, 8):
+        err_console.print(
+            f"[bold red]Error:[/bold red] --quantize must be 4 or 8 (got {quantize_bits})."
+        )
+        raise typer.Exit(code=1)
+    if group_size not in (32, 64, 128):
+        err_console.print(
+            f"[bold red]Error:[/bold red] --group-size must be 32, 64, or 128 (got {group_size})."
+        )
+        raise typer.Exit(code=1)
 
-    target = out if out is not None else default_model_dir(repo)
+    try:
+        target = out if out is not None else default_model_dir(repo)
+    except MetalLMError as exc:
+        err_console.print(f"[bold red]Error:[/bold red] {exc}")
+        raise typer.Exit(code=1) from exc
     err_console.print(f"[dim]Checking config.json and pulling {repo} -> {target} ...[/dim]")
     try:
         res = pull_model(
@@ -885,10 +1210,26 @@ def decide(
             q_obj = {"type": "noul", "instructions": question}
         req = {"state": state, "questions": {"decision": q_obj}}
 
+    if max_ctx < 1:
+        err_console.print("[bold red]Error:[/bold red] --max-ctx must be >= 1.")
+        raise typer.Exit(code=1)
+    if temperature is not None and (not math.isfinite(temperature) or temperature <= 0.0):
+        err_console.print("[bold red]Error:[/bold red] --temp must be finite and > 0.")
+        raise typer.Exit(code=1)
+
     model_dir = _resolve_or_exit(model)
-    dec_cfg = DecisionConfig.from_dir(model_dir)
+    try:
+        dec_cfg = DecisionConfig.from_dir(model_dir)
+    except (MetalLMError, OSError, ValueError) as exc:
+        err_console.print(f"[bold red]Error loading decision config:[/bold red] {exc}")
+        raise typer.Exit(code=1) from exc
     with _load_or_exit(model_dir) as engine:
-        with engine.create_session(max_ctx=max_ctx) as session:
+        try:
+            sess = engine.create_session(max_ctx=max_ctx)
+        except MetalLMError as exc:
+            err_console.print(f"[bold red]Error:[/bold red] {exc}")
+            raise typer.Exit(code=1) from exc
+        with sess as session:
             try:
                 summary, details = evaluate_decisions(
                     engine, session, req, dec_cfg, temperature_override=temperature
@@ -960,8 +1301,9 @@ def list_models_cmd(
     items = list_local_models(target_dir)
     if not items:
         err_console.print(
-            f"[yellow]No models found in {target_dir}.[/yellow] "
-            f"Pull one with: [cyan]metal-lm pull mlx-community/Qwen2.5-7B-Instruct-4bit[/cyan]"
+            f"[yellow]No models found in {target_dir}.[/yellow]\n"
+            f"Browse models that fit your hardware: [cyan]metal-lm catalog[/cyan]\n"
+            f"Or pull one directly: [cyan]metal-lm pull mlx-community/Qwen2.5-7B-Instruct-4bit[/cyan]"
         )
         return
 
@@ -982,6 +1324,307 @@ def list_models_cmd(
     out_console.print(table)
 
 
+@app.command("catalog")
+def catalog_cmd(
+    task: Annotated[
+        Optional[str],
+        typer.Option(
+            "--task",
+            "-t",
+            help="Filter by task: fast, chat, code, reasoning, moe, decision",
+        ),
+    ] = None,
+    ctx: Annotated[
+        int,
+        typer.Option("--ctx", help="Target context window used to size KV cache (default: 8192)"),
+    ] = 8192,
+    ram_gb: Annotated[
+        Optional[float],
+        typer.Option("--ram-gb", help="Simulate unified RAM (GB) instead of probing local GPU"),
+    ] = None,
+    include_all: Annotated[
+        bool,
+        typer.Option("--all", "-a", help="Include models that exceed your GPU working set"),
+    ] = False,
+    search: Annotated[
+        Optional[str],
+        typer.Option("--search", "-s", help="Search HuggingFace Hub live and filter for your GPU"),
+    ] = None,
+    limit: Annotated[
+        int,
+        typer.Option("--limit", "-n", help="Max results when using --search"),
+    ] = 10,
+    token: Annotated[
+        Optional[str],
+        typer.Option("--token", help="HuggingFace token for --search (or set HF_TOKEN)"),
+    ] = None,
+    as_json: Annotated[
+        bool,
+        typer.Option("--json", help="Emit machine-readable JSON output"),
+    ] = False,
+) -> None:
+    """List compatible models sized for your Apple Silicon GPU and unified memory."""
+    if task is not None and task.strip().lower() not in VALID_TASKS:
+        err_console.print(
+            f"[bold red]Error:[/bold red] Unknown --task '{task}'. "
+            f"Choose from: {', '.join(sorted(VALID_TASKS))}"
+        )
+        raise typer.Exit(code=1)
+
+    try:
+        hw = detect_hardware_profile(ram_gb_override=ram_gb)
+    except MetalLMError as exc:
+        err_console.print(f"[bold red]Error:[/bold red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    if search:
+        if not as_json:
+            err_console.print(
+                f"[dim]Searching HuggingFace Hub for '{search}' compatible with {hw.device_name} "
+                f"({hw.working_set_gb:.1f} GB working set)...[/dim]"
+            )
+        try:
+            recs = search_hub_compatible_models(
+                search,
+                hw,
+                ctx=max(256, ctx),
+                limit=max(1, limit),
+                include_all=include_all,
+                token=token,
+            )
+        except MetalLMError as exc:
+            err_console.print(f"[bold red]Error:[/bold red] {exc}")
+            raise typer.Exit(code=1) from exc
+    else:
+        recs = recommend_models(
+            hw,
+            ctx=max(256, ctx),
+            task=task,
+            include_all=include_all,
+        )
+
+    if as_json:
+        payload = {
+            "hardware": {
+                "device_name": hw.device_name,
+                "working_set_gb": round(hw.working_set_gb, 2),
+                "supports_bfloat16": hw.supports_bfloat16,
+                "supports_apple9": hw.supports_apple9,
+                "is_override": hw.is_override,
+            },
+            "target_ctx": ctx,
+            "count": len(recs),
+            "models": [r.to_dict() for r in recs],
+        }
+        sys.stdout.write(json.dumps(payload, indent=2) + "\n")
+        return
+
+    if not recs:
+        err_console.print(
+            f"[yellow]No compatible models matched for {hw.device_name} "
+            f"({hw.working_set_gb:.1f} GB GPU working set).[/yellow] Try [cyan]--all[/cyan]."
+        )
+        return
+
+    fit_styles = {
+        "optimal": "[bold green]optimal[/bold green]",
+        "fits": "[cyan]fits[/cyan]",
+        "tight": "[yellow]tight[/yellow]",
+        "too_large": "[red]too large[/red]",
+        "unsupported_gpu": "[red]unsupported[/red]",
+    }
+
+    title_src = f"HF Search '{search}'" if search else "Compatible Models"
+    table = Table(
+        title=(
+            f"metal-lm {title_src} — {hw.device_name} "
+            f"({hw.working_set_gb:.1f} GB GPU working set, ctx={ctx:,})"
+        )
+    )
+    table.add_column("Repo ID", style="bold cyan", overflow="fold")
+    table.add_column("Arch", no_wrap=True)
+    table.add_column("RAM", justify="right", no_wrap=True)
+    table.add_column("Fit", no_wrap=True)
+    table.add_column("Ctx", justify="right", no_wrap=True)
+    table.add_column("Tasks", style="dim")
+
+    for r in recs:
+        m = r.model
+        ram_str = f"{r.total_gb:.1f} GB"
+        ctx_str = f"{r.recommended_max_ctx // 1024}K" if r.recommended_max_ctx >= 1024 else (
+            str(r.recommended_max_ctx) if r.recommended_max_ctx > 0 else "—"
+        )
+        fit_label = fit_styles.get(r.fit, r.fit)
+        if r.installed:
+            fit_label += " [dim](installed)[/dim]"
+        tags = ", ".join(m.tasks)
+        if m.pull_extra_args:
+            tags += f" ({m.pull_extra_args})"
+        prec_short = m.precision.split()[0].replace("_G64", "")
+        arch_str = f"{m.model_type}/{prec_short}"
+        table.add_row(m.repo_id, arch_str, ram_str, fit_label, ctx_str, tags)
+
+    out_console.print(table)
+
+    # Show quick next-step pull command for the highest-capacity optimal/fits model
+    best_pick = next((r for r in reversed(recs) if r.fit in ("optimal", "fits")), recs[0])
+    err_console.print(
+        f"[dim]Pull a model:[/dim] [cyan]{best_pick.model.pull_command()}[/cyan]"
+        + (
+            "  [dim]| Pass --all to see larger models[/dim]"
+            if not include_all
+            else ""
+        )
+    )
+
+
+@app.command("rm")
+def remove_model_cmd(
+    model: Annotated[
+        str,
+        typer.Argument(help="Model name in ~/.metal-lm/models to remove"),
+    ],
+    directory: Annotated[
+        Optional[Path],
+        typer.Option(
+            "--dir",
+            "-d",
+            help="Model store directory (default: ~/.metal-lm/models or METAL_LM_MODELS_DIR)",
+        ),
+    ] = None,
+    yes: Annotated[
+        bool,
+        typer.Option("--yes", "-y", help="Skip confirmation prompt"),
+    ] = False,
+) -> None:
+    """Remove a locally downloaded model from ~/.metal-lm/models."""
+    ref = model.strip()
+    if not ref or "\x00" in ref or "/" in ref or "\\" in ref or ref in (".", ".."):
+        err_console.print(
+            f"[bold red]Error:[/bold red] Invalid model name '{model}'. "
+            "Pass a model name from 'metal-lm models' (no path separators)."
+        )
+        raise typer.Exit(code=1)
+    target_dir = directory.expanduser() if directory is not None else get_models_dir()
+    candidate = target_dir / ref
+    if not yes:
+        if candidate.parent.resolve() != target_dir.resolve():
+            err_console.print(f"[bold red]Error:[/bold red] Refusing to remove path outside model store: {candidate}")
+            raise typer.Exit(code=1)
+        if not candidate.exists() and not candidate.is_symlink():
+            err_console.print(f"[bold red]Error:[/bold red] Model '{model}' not found in '{target_dir}'.")
+            raise typer.Exit(code=1)
+        if not typer.confirm(f"Remove '{candidate}'?"):
+            err_console.print("[dim]Aborted.[/dim]")
+            return
+    try:
+        removed, freed = remove_local_model(model, models_dir=target_dir)
+    except MetalLMError as exc:
+        err_console.print(f"[bold red]Error:[/bold red] {exc}")
+        raise typer.Exit(code=1) from exc
+    freed_mb = freed / (1024.0 * 1024.0)
+    size_str = f"{freed_mb / 1024.0:.2f} GB" if freed_mb >= 1024.0 else f"{freed_mb:.1f} MB"
+    out_console.print(f"[green]Removed[/green] {removed} (freed {size_str})")
+
+
+@app.command()
+def doctor(
+    as_json: Annotated[
+        bool,
+        typer.Option("--json", help="Emit machine-readable JSON diagnostics"),
+    ] = False,
+) -> None:
+    """Inspect Apple Silicon GPU, native Metal library, and local model store health."""
+    models_dir = get_models_dir()
+    local_models = list_local_models(models_dir)
+
+    disk_free_gb: float | None = None
+    try:
+        disk_probe = models_dir if models_dir.exists() else models_dir.parent
+        while not disk_probe.exists() and disk_probe != disk_probe.parent:
+            disk_probe = disk_probe.parent
+        disk_free_gb = shutil.disk_usage(disk_probe).free / (1024.0**3)
+    except OSError:
+        disk_free_gb = None
+
+    lib_path: str | None = None
+    lib_error: str | None = None
+    try:
+        lib_path = str(find_library_path())
+    except MetalLMError as exc:
+        lib_error = str(exc)
+
+    gpu_info: dict[str, object] | None = None
+    gpu_error: str | None = None
+    if lib_path is not None:
+        try:
+            dev = get_device_info()
+            gpu_info = {
+                "device_name": dev.device_name,
+                "recommended_max_working_set_gb": round(dev.recommended_max_working_set_gb, 2),
+                "max_buffer_gb": round(dev.max_buffer_length / (1024.0**3), 2),
+                "page_size": dev.page_size,
+                "has_unified_memory": dev.has_unified_memory,
+                "supports_bfloat16": dev.supports_bfloat16,
+                "supports_apple9": dev.supports_apple9,
+            }
+        except MetalLMError as exc:
+            gpu_error = str(exc)
+
+    report = {
+        "ok": lib_error is None and gpu_error is None,
+        "platform": platform.platform(),
+        "machine": platform.machine(),
+        "python": platform.python_version(),
+        "library_path": lib_path,
+        "library_error": lib_error,
+        "gpu": gpu_info,
+        "gpu_error": gpu_error,
+        "supported_model_types": sorted(SUPPORTED_MODEL_TYPES),
+        "models_dir": str(models_dir),
+        "models_installed": len(local_models),
+        "disk_free_gb": round(disk_free_gb, 2) if disk_free_gb is not None else None,
+    }
+
+    if as_json:
+        sys.stdout.write(json.dumps(report, indent=2) + "\n")
+        if not report["ok"]:
+            raise typer.Exit(code=1)
+        return
+
+    table = Table(title="metal-lm Doctor — System & Metal Diagnostics", show_header=False, box=None)
+    table.add_column("Check", style="bold cyan", no_wrap=True)
+    table.add_column("Status")
+    table.add_row("OS / Arch", f"{report['platform']} ({report['machine']})")
+    table.add_row("Python", str(report["python"]))
+    table.add_row(
+        "Native Library",
+        f"[green]{lib_path}[/green]" if lib_path else f"[bold red]{lib_error}[/bold red]",
+    )
+    if gpu_info is not None:
+        features = []
+        if gpu_info["has_unified_memory"]:
+            features.append("Unified Memory")
+        if gpu_info["supports_bfloat16"]:
+            features.append("BF16")
+        if gpu_info["supports_apple9"]:
+            features.append("Apple9+")
+        table.add_row(
+            "Metal GPU",
+            f"[green]{gpu_info['device_name']}[/green] "
+            f"(working set {gpu_info['recommended_max_working_set_gb']:.1f} GB, "
+            f"page {gpu_info['page_size']} B, {', '.join(features)})",
+        )
+    else:
+        table.add_row("Metal GPU", f"[bold red]{gpu_error or 'unavailable'}[/bold red]")
+    table.add_row("Supported Types", ", ".join(sorted(SUPPORTED_MODEL_TYPES)))
+    free_str = f"{disk_free_gb:.1f} GB free" if disk_free_gb is not None else "unknown free"
+    table.add_row("Model Store", f"{models_dir} ({len(local_models)} models, {free_str})")
+    out_console.print(table)
+    if not report["ok"]:
+        raise typer.Exit(code=1)
+
+
 @app.command()
 def serve(
     model: Annotated[
@@ -998,19 +1641,37 @@ def serve(
     ] = 8080,
     max_ctx: Annotated[
         int,
-        typer.Option("--max-ctx", help="KV cache max context length"),
+        typer.Option("--max-ctx", help="KV cache max context length per slot"),
     ] = 16384,
     default_max_tokens: Annotated[
         int,
         typer.Option("--max-tokens", "-n", help="Default max_tokens when omitted by client"),
     ] = 2048,
+    kv_slots: Annotated[
+        int,
+        typer.Option("--kv-slots", help="Number of prefix-routed KV cache slots (default: 1)"),
+    ] = 1,
+    max_queue: Annotated[
+        int,
+        typer.Option("--max-queue", help="Maximum queued requests before returning HTTP 503"),
+    ] = 32,
     served_model_name: Annotated[
         Optional[str],
         typer.Option("--served-model-name", help="Model ID advertised on /v1/models (default: folder name)"),
     ] = None,
     api_key: Annotated[
         Optional[str],
-        typer.Option("--api-key", help="Optional Bearer token required on /v1/* endpoints"),
+        typer.Option(
+            "--api-key",
+            help="Optional Bearer token required on /v1/* and /metrics (or set METAL_LM_API_KEY)",
+        ),
+    ] = None,
+    cors_origin: Annotated[
+        Optional[list[str]],
+        typer.Option(
+            "--cors-origin",
+            help="Allowed CORS origin (repeatable; defaults to '*' for local development)",
+        ),
     ] = None,
     telemetry_log: Annotated[
         Optional[Path],
@@ -1021,10 +1682,57 @@ def serve(
         typer.Option("--log-level", help="Uvicorn log level (info, warning, error)"),
     ] = "info",
 ) -> None:
-    """Start an OpenAI-compatible HTTP/SSE server for agent harnesses (pi, Aider, OpenCode, SDKs)."""
+    """Start an OpenAI-compatible & Decision HTTP/SSE server for agent harnesses and local production."""
     import uvicorn
 
     from .server import create_app
+
+    if port < 1 or port > 65535:
+        err_console.print(f"[bold red]Error:[/bold red] --port must be in [1, 65535] (got {port}).")
+        raise typer.Exit(code=1)
+    if max_ctx < 1:
+        err_console.print("[bold red]Error:[/bold red] --max-ctx must be >= 1.")
+        raise typer.Exit(code=1)
+    if default_max_tokens < 1:
+        err_console.print("[bold red]Error:[/bold red] --max-tokens must be >= 1.")
+        raise typer.Exit(code=1)
+    if kv_slots < 1:
+        err_console.print("[bold red]Error:[/bold red] --kv-slots must be >= 1.")
+        raise typer.Exit(code=1)
+    if max_queue < 1:
+        err_console.print("[bold red]Error:[/bold red] --max-queue must be >= 1.")
+        raise typer.Exit(code=1)
+    valid_log_levels = {"critical", "error", "warning", "info", "debug", "trace"}
+    norm_log_level = log_level.strip().lower()
+    if norm_log_level not in valid_log_levels:
+        err_console.print(
+            f"[bold red]Error:[/bold red] Invalid --log-level '{log_level}'. "
+            f"Choose from: {', '.join(sorted(valid_log_levels))}."
+        )
+        raise typer.Exit(code=1)
+
+    if api_key is not None:
+        if not api_key.strip():
+            err_console.print("[bold red]Error:[/bold red] --api-key must not be empty.")
+            raise typer.Exit(code=1)
+        resolved_key: str | None = api_key.strip()
+    else:
+        env_key = os.environ.get("METAL_LM_API_KEY")
+        if env_key is not None and not env_key.strip():
+            err_console.print(
+                "[bold red]Error:[/bold red] METAL_LM_API_KEY is set but empty. "
+                "Unset it to disable auth or set a non-empty key."
+            )
+            raise typer.Exit(code=1)
+        resolved_key = env_key.strip() if env_key else None
+
+    origins = tuple(o.strip() for o in (cors_origin or []) if o.strip()) or ("*",)
+
+    if host not in ("127.0.0.1", "localhost", "::1") and not resolved_key:
+        err_console.print(
+            "[bold yellow]Warning:[/bold yellow] Binding to non-loopback address "
+            f"'{host}' without --api-key / METAL_LM_API_KEY."
+        )
 
     model_dir = _resolve_or_exit(model)
     model_id = served_model_name or model_dir.name
@@ -1036,10 +1744,12 @@ def serve(
             Panel.fit(
                 f"[bold]{model_id}[/bold] on [cyan]{i.device_name}[/cyan]\n"
                 f"{i.architecture or i.model_type} ({i.num_hidden_layers}L, {i.dtype}, "
-                f"tpl={i.chat_template}) | weights {i.weight_mb:.1f} MB | max_ctx {max_ctx:,}\n"
+                f"tpl={i.chat_template}) | weights {i.weight_mb:.1f} MB | "
+                f"max_ctx {max_ctx:,} x {max(1, kv_slots)} slot(s)\n"
                 f"[green]Base URL:[/green]  {base_url}\n"
                 f"[dim]Endpoints: GET /v1/models | POST /v1/chat/completions | "
-                f"POST /v1/completions | GET /v1/telemetry | GET /health[/dim]\n"
+                f"POST /v1/completions | POST /v1/decisions | GET /v1/telemetry | "
+                f"GET /metrics | GET /health[/dim]\n"
                 f"[dim]pi config: ~/.pi/agent/models.json -> api=\"openai-completions\", "
                 f"baseUrl=\"{base_url}\", id=\"{model_id}\"[/dim]",
                 title="metal-lm serve (OpenAI-compatible)",
@@ -1053,10 +1763,19 @@ def serve(
             served_model_name=model_id,
             max_ctx=max_ctx,
             default_max_tokens=default_max_tokens,
-            api_key=api_key,
+            api_key=resolved_key,
             telemetry_log=telemetry_log,
+            kv_slots=kv_slots,
+            max_queue=max_queue,
+            cors_origins=origins,
         )
-        uvicorn.run(asgi_app, host=host, port=port, log_level=log_level)
+        uvicorn.run(
+            asgi_app,
+            host=host,
+            port=port,
+            log_level=norm_log_level,
+            timeout_graceful_shutdown=10,
+        )
 
 
 if __name__ == "__main__":

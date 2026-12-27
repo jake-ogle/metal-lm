@@ -29,6 +29,43 @@ namespace metal_lm {
 
 namespace {
 
+constexpr uint64_t kMaxSafetensorsHeaderBytes = 256ull * 1024 * 1024;
+
+size_t checked_mul_size(size_t a, size_t b, const char* what) {
+    if (a != 0 && b > std::numeric_limits<size_t>::max() / a) {
+        throw std::overflow_error(std::string("size_t overflow computing ") + what);
+    }
+    return a * b;
+}
+
+size_t checked_add_size(size_t a, size_t b, const char* what) {
+    if (b > std::numeric_limits<size_t>::max() - a) {
+        throw std::overflow_error(std::string("size_t overflow computing ") + what);
+    }
+    return a + b;
+}
+
+size_t checked_tensor_bytes(const std::vector<int64_t>& shape, DType dtype, std::string_view name) {
+    const size_t elem_sz = dtype_size(dtype);
+    if (shape.empty()) return 0;
+    size_t n = 1;
+    for (int64_t d : shape) {
+        if (d < 0) {
+            throw std::runtime_error("Negative dimension in safetensors tensor: " + std::string(name));
+        }
+        const size_t ud = static_cast<size_t>(d);
+        if (ud == 0) return 0;
+        if (n > std::numeric_limits<size_t>::max() / ud) {
+            throw std::runtime_error("Dimension overflow in safetensors tensor: " + std::string(name));
+        }
+        n *= ud;
+    }
+    if (n > std::numeric_limits<size_t>::max() / elem_sz) {
+        throw std::runtime_error("Byte size overflow in safetensors tensor: " + std::string(name));
+    }
+    return n * elem_sz;
+}
+
 struct MappedFile {
     void* data = nullptr;
     size_t size = 0;
@@ -71,11 +108,11 @@ struct MappedFile {
             ::close(fd);
             throw std::runtime_error("fstat failed on: " + p.string());
         }
-        const size_t fsz = static_cast<size_t>(st.st_size);
-        if (fsz < 8) {
+        if (st.st_size < 8) {
             ::close(fd);
             throw std::runtime_error("Safetensors file too small: " + p.string());
         }
+        const size_t fsz = static_cast<size_t>(st.st_size);
         void* ptr = ::mmap(nullptr, fsz, PROT_READ, MAP_PRIVATE, fd, 0);
         ::close(fd);
         if (ptr == MAP_FAILED) {
@@ -115,12 +152,13 @@ struct WorkItem {
 };
 
 DType parse_st_dtype(std::string_view dt) {
-    if (dt == "F32")  return DType::F32;
-    if (dt == "F16")  return DType::F16;
-    if (dt == "BF16") return DType::BF16;
-    if (dt == "I32")  return DType::I32;
-    if (dt == "U32")  return DType::U32;
-    if (dt == "U8")   return DType::U8;
+    if (dt == "F32")     return DType::F32;
+    if (dt == "F16")     return DType::F16;
+    if (dt == "BF16")    return DType::BF16;
+    if (dt == "I32")     return DType::I32;
+    if (dt == "U32")     return DType::U32;
+    if (dt == "U8")      return DType::U8;
+    if (dt == "F8_E4M3") return DType::F8_E4M3;
     throw std::runtime_error("Unsupported safetensors dtype: " + std::string(dt));
 }
 
@@ -132,6 +170,7 @@ const char* st_dtype_str(DType dt) {
         case DType::I32:  return "I32";
         case DType::U32:  return "U32";
         case DType::U8:   return "U8";
+        case DType::F8_E4M3: return "F8_E4M3";
     }
     throw std::runtime_error("Unknown dtype");
 }
@@ -185,7 +224,27 @@ std::vector<std::filesystem::path> discover_shards(const std::filesystem::path& 
         }
         std::vector<std::filesystem::path> paths;
         paths.reserve(shard_names.size());
-        for (const auto& s : shard_names) paths.push_back(input_dir / s);
+        const auto base_dir = std::filesystem::weakly_canonical(input_dir);
+        for (const auto& s : shard_names) {
+            std::filesystem::path rel(s);
+            if (rel.empty() || rel.is_absolute()) {
+                throw std::runtime_error("Invalid shard path in weight_map: " + s);
+            }
+            for (const auto& part : rel) {
+                if (part == "..") {
+                    throw std::runtime_error("Path traversal rejected in weight_map: " + s);
+                }
+            }
+            const auto candidate = std::filesystem::weakly_canonical(input_dir / rel);
+            auto base_it = base_dir.begin();
+            auto cand_it = candidate.begin();
+            for (; base_it != base_dir.end(); ++base_it, ++cand_it) {
+                if (cand_it == candidate.end() || *cand_it != *base_it) {
+                    throw std::runtime_error("Path traversal rejected in weight_map (escapes input_dir): " + s);
+                }
+            }
+            paths.push_back(input_dir / rel);
+        }
         return paths;
     }
 
@@ -214,77 +273,107 @@ size_t scan_shard_header(const std::filesystem::path& path,
     if (fd < 0) {
         throw std::runtime_error("Failed to open '" + path.string() + "': " + std::strerror(errno));
     }
+    struct FdGuard {
+        int fd = -1;
+        ~FdGuard() {
+            if (fd >= 0) ::close(fd);
+        }
+        void close() noexcept {
+            if (fd >= 0) {
+                ::close(fd);
+                fd = -1;
+            }
+        }
+    } fd_guard{fd};
+
     struct stat st{};
-    if (::fstat(fd, &st) != 0) {
-        ::close(fd);
+    if (::fstat(fd_guard.fd, &st) != 0) {
         throw std::runtime_error("fstat failed on: " + path.string());
     }
-    const size_t file_size = static_cast<size_t>(st.st_size);
-    if (file_size < 8) {
-        ::close(fd);
+    if (st.st_size < 8) {
         throw std::runtime_error("Safetensors file too small: " + path.string());
     }
+    const size_t file_size = static_cast<size_t>(st.st_size);
 
     uint64_t header_len = 0;
-    try {
-        pread_exact(fd, &header_len, sizeof(uint64_t), 0, path);
-        if (header_len == 0 || 8 + header_len > file_size) {
-            throw std::runtime_error("Invalid safetensors header in: " + path.string());
+    pread_exact(fd_guard.fd, &header_len, sizeof(uint64_t), 0, path);
+    if (header_len == 0 || header_len > kMaxSafetensorsHeaderBytes ||
+        header_len > file_size - 8u) {
+        throw std::runtime_error("Invalid safetensors header in: " + path.string());
+    }
+    std::string hdr(static_cast<size_t>(header_len), '\0');
+    pread_exact(fd_guard.fd, hdr.data(), static_cast<size_t>(header_len), 8, path);
+    fd_guard.close();
+
+    const size_t data_offset = static_cast<size_t>(8 + header_len);
+    yyjson_read_err err{};
+    yyjson_doc* doc = yyjson_read_opts(hdr.data(), hdr.size(), 0, nullptr, &err);
+    if (!doc) {
+        throw std::runtime_error("Failed to parse safetensors JSON header in: " + path.string());
+    }
+    struct Guard { yyjson_doc* d; ~Guard() { yyjson_doc_free(d); } } g{doc};
+
+    yyjson_val* root = yyjson_doc_get_root(doc);
+    if (!root || !yyjson_is_obj(root)) {
+        throw std::runtime_error("Safetensors header is not a JSON object");
+    }
+
+    size_t idx = 0, max = 0;
+    yyjson_val* key = nullptr;
+    yyjson_val* val = nullptr;
+    yyjson_obj_foreach(root, idx, max, key, val) {
+        std::string_view name(yyjson_get_str(key), yyjson_get_len(key));
+        if (name == "__metadata__") continue;
+
+        if (!yyjson_is_obj(val)) {
+            throw std::runtime_error("Invalid tensor entry in safetensors: " + std::string(name));
         }
-        std::string hdr(static_cast<size_t>(header_len), '\0');
-        pread_exact(fd, hdr.data(), static_cast<size_t>(header_len), 8, path);
-        ::close(fd);
 
-        const size_t data_offset = static_cast<size_t>(8 + header_len);
-        yyjson_read_err err{};
-        yyjson_doc* doc = yyjson_read_opts(hdr.data(), hdr.size(), 0, nullptr, &err);
-        if (!doc) {
-            throw std::runtime_error("Failed to parse safetensors JSON header in: " + path.string());
-        }
-        struct Guard { yyjson_doc* d; ~Guard() { yyjson_doc_free(d); } } g{doc};
-
-        yyjson_val* root = yyjson_doc_get_root(doc);
-        if (!root || !yyjson_is_obj(root)) {
-            throw std::runtime_error("Safetensors header is not a JSON object");
+        yyjson_val* dt_v = yyjson_obj_get(val, "dtype");
+        yyjson_val* shape_v = yyjson_obj_get(val, "shape");
+        yyjson_val* offsets_v = yyjson_obj_get(val, "data_offsets");
+        if (!dt_v || !yyjson_is_str(dt_v) || !shape_v || !yyjson_is_arr(shape_v) ||
+            !offsets_v || !yyjson_is_arr(offsets_v) || yyjson_arr_size(offsets_v) != 2) {
+            throw std::runtime_error("Malformed tensor metadata for: " + std::string(name));
         }
 
-        size_t idx = 0, max = 0;
-        yyjson_val* key = nullptr;
-        yyjson_val* val = nullptr;
-        yyjson_obj_foreach(root, idx, max, key, val) {
-            std::string_view name(yyjson_get_str(key), yyjson_get_len(key));
-            if (name == "__metadata__") continue;
+        InputTensorMeta t;
+        t.name = std::string(name);
+        t.dtype = parse_st_dtype({yyjson_get_str(dt_v), yyjson_get_len(dt_v)});
+        t.shard_idx = shard_idx;
 
-            yyjson_val* dt_v = yyjson_obj_get(val, "dtype");
-            yyjson_val* shape_v = yyjson_obj_get(val, "shape");
-            yyjson_val* offsets_v = yyjson_obj_get(val, "data_offsets");
-            if (!dt_v || !yyjson_is_str(dt_v) || !shape_v || !yyjson_is_arr(shape_v) ||
-                !offsets_v || !yyjson_is_arr(offsets_v) || yyjson_arr_size(offsets_v) != 2) {
-                throw std::runtime_error("Malformed tensor metadata for: " + std::string(name));
+        size_t sidx = 0, smax = 0;
+        yyjson_val* dim_v = nullptr;
+        yyjson_arr_foreach(shape_v, sidx, smax, dim_v) {
+            if (!yyjson_is_uint(dim_v)) {
+                throw std::runtime_error("Invalid negative or non-integer dimension for: " + t.name);
             }
-
-            InputTensorMeta t;
-            t.name = std::string(name);
-            t.dtype = parse_st_dtype({yyjson_get_str(dt_v), yyjson_get_len(dt_v)});
-            t.shard_idx = shard_idx;
-
-            size_t sidx = 0, smax = 0;
-            yyjson_val* dim_v = nullptr;
-            yyjson_arr_foreach(shape_v, sidx, smax, dim_v) {
-                t.shape.push_back(static_cast<int64_t>(yyjson_get_sint(dim_v)));
+            const uint64_t d = yyjson_get_uint(dim_v);
+            if (d > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+                throw std::runtime_error("Dimension overflows int64 for: " + t.name);
             }
-            const uint64_t begin_off = yyjson_get_uint(yyjson_arr_get(offsets_v, 0));
-            const uint64_t end_off = yyjson_get_uint(yyjson_arr_get(offsets_v, 1));
-            if (end_off < begin_off || data_offset + end_off > file_size) {
-                throw std::runtime_error("Out-of-bounds data_offsets for: " + t.name);
-            }
-            t.file_offset = data_offset + static_cast<size_t>(begin_off);
-            t.byte_size = static_cast<size_t>(end_off - begin_off);
-            out.push_back(std::move(t));
+            t.shape.push_back(static_cast<int64_t>(d));
         }
-    } catch (...) {
-        ::close(fd);
-        throw;
+        yyjson_val* off0_v = yyjson_arr_get(offsets_v, 0);
+        yyjson_val* off1_v = yyjson_arr_get(offsets_v, 1);
+        if (!yyjson_is_uint(off0_v) || !yyjson_is_uint(off1_v)) {
+            throw std::runtime_error("Invalid non-uint data_offsets for: " + t.name);
+        }
+        const uint64_t begin_off = yyjson_get_uint(off0_v);
+        const uint64_t end_off = yyjson_get_uint(off1_v);
+        if (end_off < begin_off || end_off > file_size - data_offset) {
+            throw std::runtime_error("Out-of-bounds data_offsets for: " + t.name);
+        }
+        t.file_offset = data_offset + static_cast<size_t>(begin_off);
+        t.byte_size = static_cast<size_t>(end_off - begin_off);
+
+        const size_t expected_bytes = checked_tensor_bytes(t.shape, t.dtype, t.name);
+        if (t.byte_size != expected_bytes) {
+            throw std::runtime_error("Tensor byte_size mismatch for '" + t.name +
+                                     "': header=" + std::to_string(t.byte_size) +
+                                     " expected=" + std::to_string(expected_bytes));
+        }
+        out.push_back(std::move(t));
     }
 
     return file_size;
@@ -296,14 +385,16 @@ bool ends_with(std::string_view s, std::string_view suffix) {
 }
 
 bool should_quantize_tensor(const InputTensorMeta& t, uint32_t group_size, bool quantize_embeddings) {
-    if (t.shape.size() != 2) return false;
+    if (t.shape.size() != 2 && t.shape.size() != 3) return false;
     if (t.dtype != DType::BF16 && t.dtype != DType::F16 && t.dtype != DType::F32) return false;
     if (!ends_with(t.name, ".weight")) return false;
     if (!quantize_embeddings &&
-        (t.name == "model.embed_tokens.weight" || t.name == "lm_head.weight")) {
+        (t.name == "model.embed_tokens.weight" || t.name == "lm_head.weight" ||
+         t.name == "language_model.model.embed_tokens.weight" ||
+         t.name == "language_model.lm_head.weight")) {
         return false;
     }
-    const int64_t K = t.shape[1];
+    const int64_t K = t.shape.back();
     if (K <= 0 || (static_cast<uint64_t>(K) % group_size) != 0u) return false;
     return true;
 }
@@ -365,9 +456,14 @@ void quantize_rows(const uint8_t* in_base,
 
             for (uint32_t i = 0; i < group_size; ++i) {
                 float v = load_elem_f32(in_row, in_dtype, k0 + i);
+                if (!std::isfinite(v)) v = 0.0f;
                 group_vals[i] = v;
                 if (v < w_min) w_min = v;
                 if (v > w_max) w_max = v;
+            }
+            if (!std::isfinite(w_min) || !std::isfinite(w_max)) {
+                w_min = 0.0f;
+                w_max = 0.0f;
             }
 
             const float range = w_max - w_min;
@@ -379,7 +475,7 @@ void quantize_rows(const uint8_t* in_base,
 
             const float s_act = load_16_to_f32(s_h, scale_dt);
             const float b_act = load_16_to_f32(b_h, scale_dt);
-            const float inv_s = (s_act > 0.0f) ? (1.0f / s_act) : 0.0f;
+            const float inv_s = (std::isfinite(s_act) && s_act > 0.0f) ? (1.0f / s_act) : 0.0f;
 
             const size_t word_base = k0 / pack_factor;
             const uint32_t words_in_group = group_size / pack_factor;
@@ -388,13 +484,8 @@ void quantize_rows(const uint8_t* in_base,
                 const uint32_t elem_base = w * pack_factor;
                 for (uint32_t sub = 0; sub < pack_factor; ++sub) {
                     const float val = group_vals[elem_base + sub];
-                    long q_l = std::lrintf((val - b_act) * inv_s);
-                    uint32_t q = 0u;
-                    if (q_l > 0) {
-                        q = (static_cast<uint32_t>(q_l) > q_max_u)
-                                ? q_max_u
-                                : static_cast<uint32_t>(q_l);
-                    }
+                    const float scaled = std::clamp((val - b_act) * inv_s, 0.0f, q_max_f);
+                    const uint32_t q = std::min(q_max_u, static_cast<uint32_t>(std::lrintf(scaled)));
                     packed |= (q << (sub * bits));
                 }
                 q_row[word_base + w] = packed;
@@ -426,6 +517,7 @@ void write_updated_config(const std::filesystem::path& input_cfg_path,
     }
 
     yyjson_mut_obj_remove_key(root, "quantization");
+    yyjson_mut_obj_remove_key(root, "quantization_config");
     yyjson_mut_val* qobj = yyjson_mut_obj(mdoc);
     yyjson_mut_obj_add_uint(mdoc, qobj, "bits", bits);
     yyjson_mut_obj_add_uint(mdoc, qobj, "group_size", group_size);
@@ -590,7 +682,6 @@ QuantizeResult quantize_model(const std::filesystem::path& input_dir,
     }
 
     const auto t0 = std::chrono::steady_clock::now();
-    std::filesystem::create_directories(output_dir);
 
     // ========================================================================
     // PASS 1: Header-only metadata scan & output shard planning (zero weight I/O)
@@ -601,6 +692,16 @@ QuantizeResult quantize_model(const std::filesystem::path& input_dir,
     for (size_t s = 0; s < shard_paths.size(); ++s) {
         total_input_bytes += scan_shard_header(shard_paths[s], s, in_metas);
     }
+
+    for (const auto& m : in_metas) {
+        if (m.dtype == DType::U32 && m.name.ends_with(".weight")) {
+            throw std::runtime_error(
+                "Input model appears to be already quantized (found U32 tensor '" + m.name +
+                "'). Quantize from a BF16/FP16 source checkpoint instead.");
+        }
+    }
+
+    std::filesystem::create_directories(output_dir);
 
     const uint32_t pack_factor = 32u / bits;
     std::vector<WorkItem> items;
@@ -623,8 +724,12 @@ QuantizeResult quantize_model(const std::filesystem::path& input_dir,
             wi.pieces.push_back(std::move(p));
         } else {
             ++quantized_count;
-            const size_t N = static_cast<size_t>(wi.input.shape[0]);
-            const size_t K = static_cast<size_t>(wi.input.shape[1]);
+            const bool is_3d = (wi.input.shape.size() == 3u);
+            const size_t E = is_3d ? static_cast<size_t>(wi.input.shape[0]) : 1u;
+            const size_t N_dim = is_3d ? static_cast<size_t>(wi.input.shape[1])
+                                       : static_cast<size_t>(wi.input.shape[0]);
+            const size_t N_rows = checked_mul_size(E, N_dim, "quantized rows");
+            const size_t K = static_cast<size_t>(wi.input.shape.back());
             const size_t packed_K = K / pack_factor;
             const size_t num_groups = K / group_size;
             wi.scale_dtype = (wi.input.dtype == DType::F16) ? DType::F16 : DType::BF16;
@@ -634,25 +739,31 @@ QuantizeResult quantize_model(const std::filesystem::path& input_dir,
             OutputPieceMeta pw;
             pw.name = wi.input.name;
             pw.dtype = DType::U32;
-            pw.shape = {static_cast<int64_t>(N), static_cast<int64_t>(packed_K)};
-            pw.byte_size = N * packed_K * sizeof(uint32_t);
+            pw.shape = is_3d ? std::vector<int64_t>{static_cast<int64_t>(E), static_cast<int64_t>(N_dim), static_cast<int64_t>(packed_K)}
+                             : std::vector<int64_t>{static_cast<int64_t>(N_dim), static_cast<int64_t>(packed_K)};
+            pw.byte_size = checked_mul_size(checked_mul_size(N_rows, packed_K, "packed weight elements"),
+                                            sizeof(uint32_t), "packed weight bytes");
 
             OutputPieceMeta ps;
             ps.name = base + ".scales";
             ps.dtype = wi.scale_dtype;
-            ps.shape = {static_cast<int64_t>(N), static_cast<int64_t>(num_groups)};
-            ps.byte_size = N * num_groups * sizeof(uint16_t);
+            ps.shape = is_3d ? std::vector<int64_t>{static_cast<int64_t>(E), static_cast<int64_t>(N_dim), static_cast<int64_t>(num_groups)}
+                             : std::vector<int64_t>{static_cast<int64_t>(N_dim), static_cast<int64_t>(num_groups)};
+            ps.byte_size = checked_mul_size(checked_mul_size(N_rows, num_groups, "scale elements"),
+                                            sizeof(uint16_t), "scale bytes");
 
             OutputPieceMeta pb;
             pb.name = base + ".biases";
             pb.dtype = wi.scale_dtype;
-            pb.shape = {static_cast<int64_t>(N), static_cast<int64_t>(num_groups)};
-            pb.byte_size = N * num_groups * sizeof(uint16_t);
+            pb.shape = ps.shape;
+            pb.byte_size = ps.byte_size;
 
             wi.all_16_aligned = ((pw.byte_size % 16u) == 0u) &&
                                 ((ps.byte_size % 16u) == 0u) &&
                                 ((pb.byte_size % 16u) == 0u);
-            wi.total_out_bytes = pw.byte_size + ps.byte_size + pb.byte_size;
+            wi.total_out_bytes = checked_add_size(
+                checked_add_size(pw.byte_size, ps.byte_size, "quantized total bytes"),
+                pb.byte_size, "quantized total bytes");
             wi.pieces.push_back(std::move(pw));
             wi.pieces.push_back(std::move(ps));
             wi.pieces.push_back(std::move(pb));
@@ -758,30 +869,42 @@ QuantizeResult quantize_model(const std::filesystem::path& input_dir,
                     write_bytes_chunked(out, src_ptr, wi->input.byte_size, out_path);
                 }
             } else {
-                const size_t N = static_cast<size_t>(wi->input.shape[0]);
-                const size_t K = static_cast<size_t>(wi->input.shape[1]);
+                const bool is_3d = (wi->input.shape.size() == 3u);
+                const size_t N = is_3d ? checked_mul_size(static_cast<size_t>(wi->input.shape[0]),
+                                                          static_cast<size_t>(wi->input.shape[1]),
+                                                          "quantizer N")
+                                       : static_cast<size_t>(wi->input.shape[0]);
+                const size_t K = static_cast<size_t>(wi->input.shape.back());
                 const size_t packed_K = K / pack_factor;
                 const size_t num_groups = K / group_size;
 
-                scratch_q.resize(N * packed_K);
-                scratch_s.resize(N * num_groups);
-                scratch_b.resize(N * num_groups);
+                scratch_q.resize(checked_mul_size(N, packed_K, "scratch_q"));
+                scratch_s.resize(checked_mul_size(N, num_groups, "scratch_s"));
+                scratch_b.resize(checked_mul_size(N, num_groups, "scratch_b"));
 
-                if (hw_threads > 1u && N >= 64u && (N * K) >= 65536u) {
+                if (hw_threads > 1u && N >= 64u && (K >= 65536u / N)) {
                     const size_t n_threads = std::min<size_t>(hw_threads, N);
                     std::vector<std::thread> workers;
+                    std::vector<std::exception_ptr> errors(n_threads);
                     workers.reserve(n_threads);
                     for (size_t ti = 0; ti < n_threads; ++ti) {
                         const size_t r0 = (N * ti) / n_threads;
                         const size_t r1 = (N * (ti + 1u)) / n_threads;
-                        workers.emplace_back([&, r0, r1]() {
-                            quantize_rows(src_ptr, wi->input.dtype, K, wi->scale_dtype,
-                                          bits, group_size,
-                                          scratch_q.data(), scratch_s.data(), scratch_b.data(),
-                                          r0, r1);
+                        workers.emplace_back([&, ti, r0, r1]() {
+                            try {
+                                quantize_rows(src_ptr, wi->input.dtype, K, wi->scale_dtype,
+                                              bits, group_size,
+                                              scratch_q.data(), scratch_s.data(), scratch_b.data(),
+                                              r0, r1);
+                            } catch (...) {
+                                errors[ti] = std::current_exception();
+                            }
                         });
                     }
                     for (auto& th : workers) th.join();
+                    for (auto& ep : errors) {
+                        if (ep) std::rethrow_exception(ep);
+                    }
                 } else {
                     quantize_rows(src_ptr, wi->input.dtype, K, wi->scale_dtype,
                                   bits, group_size,

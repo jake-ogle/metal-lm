@@ -77,10 +77,12 @@ echo "Summarize why GQA shrinks KV cache." | \
 | `--temp` | — | `0.0` | Sampling temperature (`0.0` = greedy argmax) |
 | `--top-k` | — | `40` | Top-K cutoff (`0` = disabled) |
 | `--top-p` | — | `0.95` | Top-P nucleus probability threshold |
+| `--min-p` | — | `0.0` | Min-P probability cutoff (`0.0` = disabled) |
 | `--repeat-penalty` | — | `1.0` | Repetition penalty (`1.0` = disabled) |
 | `--seed` | — | `42` | PRNG seed |
 | `--stop` | — | `None` | Stop sequence (repeatable, e.g. `--stop "###" --stop "\n\n"`) |
 | `--no-stats` | — | `False` | Suppress `stderr` model header and timing summary |
+| `--telemetry-log` | — | `None` | Write per-token telemetry events to JSONL file |
 
 ### `metal-lm chat`
 
@@ -99,8 +101,10 @@ uv run metal-lm chat models/Qwen2.5-0.5B-Instruct --temp 0.7 --max-tokens 512
 | `--temp` | — | `0.7` | Sampling temperature (`0.0` = greedy) |
 | `--top-k` | — | `40` | Top-K sampling cutoff |
 | `--top-p` | — | `0.9` | Top-P nucleus threshold |
+| `--min-p` | — | `0.0` | Min-P probability cutoff (`0.0` = disabled) |
 | `--repeat-penalty` | — | `1.05` | Repetition penalty |
 | `--seed` | — | `42` | Base PRNG seed (incremented per turn) |
+| `--telemetry-log` | — | `None` | Write per-token telemetry events to JSONL file |
 
 #### REPL Slash Commands
 
@@ -113,6 +117,7 @@ uv run metal-lm chat models/Qwen2.5-0.5B-Instruct --temp 0.7 --max-tokens 512
 | `/temp <float>` | Update sampling temperature (`0` = greedy) |
 | `/max-tokens <n>` | Update max tokens per reply |
 | `/top-p <float>` | Update Top-P nucleus threshold |
+| `/min-p <float>` | Update Min-P probability cutoff (`0` = disabled) |
 | `/top-k <n>` | Update Top-K cutoff |
 | `/quit` (`/exit`, `/q`) | Exit the chat REPL |
 
@@ -173,28 +178,32 @@ uv run metal-lm quantize models/Qwen2.5-0.5B-Instruct models/Qwen2.5-0.5B-Q8 \
 Starts a local **OpenAI-compatible HTTP / SSE server** ([python/metal_lm/server.py](../python/metal_lm/server.py), [python/metal_lm/tools.py](../python/metal_lm/tools.py)) designed for coding-agent harnesses like **`pi`**, Aider, OpenCode, Continue, Cline, or standard OpenAI Python/TypeScript SDKs.
 
 Key features:
-- **Automatic LCP KV-Cache Prefix Reuse:** Keeps a persistent `Session` across requests so multi-turn agent loops only prefill the new tool response / user turn and report `usage.prompt_tokens_details.cached_tokens`.
-- **Tool / Function Calling:** Formats OpenAI `tools`, `tool_choice`, `assistant.tool_calls`, and `role: "tool"` messages into native ChatML/Qwen2.5 (`<tools>`, `<tool_call>`, `<tool_response>`), Llama-3, or Mistral (`[AVAILABLE_TOOLS]`, `[TOOL_CALLS]`, `[TOOL_RESULTS]`) formats, and incrementally parses streamed tool calls into OpenAI `delta.tool_calls` without leaking raw XML tags.
-- **Disconnect Cancellation:** Detects HTTP client disconnect mid-stream and aborts the Metal GPU decode loop on the very next token.
-- **Live Metal Telemetry Endpoint:** `GET /v1/telemetry` returns real-time GPU memory, process RSS, KV utilization, and throughput percentiles.
+- **Prefix-Routed Multi-Slot KV Cache (`--kv-slots`):** Keeps one or more persistent `Session`s across requests and automatically routes incoming prompts to the slot with the longest matching prefix, reporting `usage.prompt_tokens_details.cached_tokens` without thrashing concurrent agents.
+- **Tool / Function Calling (`<think>`-Safe):** Formats OpenAI `tools`, `tool_choice`, `assistant.tool_calls`, and `role: "tool"` messages into native ChatML/Qwen2.5/Qwen3 (`<tools>`, `<tool_call>`, `<tool_response>`), Llama-3, or Mistral (`[AVAILABLE_TOOLS]`, `[TOOL_CALLS]`, `[TOOL_RESULTS]`) formats, incrementally parsing streamed tool calls while shielding `<think>...</think>` reasoning blocks.
+- **Cooperative Disconnect Cancellation & Backpressure:** Detects HTTP client disconnect both in queue and mid-stream, immediately cancelling multi-chunk prefill or decode via `metal_lm_session_cancel`, and enforces `--max-queue` with HTTP `503` + `Retry-After`.
+- **Production Observability & Decision Serving:** Exposes `GET /metrics` (Prometheus text format), `GET /v1/telemetry`, `GET /v1/models/{id}`, `POST /v1/decisions` (single-pass bidirectional decision scoring), `X-Request-Id` correlation, constant-time Bearer auth (`--api-key` / `METAL_LM_API_KEY`), and proper HTTP `400` `context_length_exceeded` errors.
 
 ```bash
-# Serve a 4-bit coding model locally on port 8080 with 16k context
-metal-lm serve Qwen2.5-Coder-7B-Instruct-4bit --port 8080 --max-ctx 16384
+# Serve a 4-bit coding model locally on port 8080 with 16k context & 2 KV slots
+metal-lm serve Qwen2.5-Coder-7B-Instruct-4bit --port 8080 --max-ctx 16384 --kv-slots 2
 
-# Optional Bearer auth & JSONL telemetry logging
-metal-lm serve Qwen2.5-Coder-7B-Instruct-4bit --api-key my-secret --telemetry-log serve.jsonl
+# Production auth via env var, restricted CORS, and JSONL telemetry
+METAL_LM_API_KEY=my-secret metal-lm serve Qwen2.5-Coder-7B-Instruct-4bit \
+  --cors-origin http://localhost:3000 --telemetry-log serve.jsonl
 ```
 
 | Option | Short | Default | Description |
 | :--- | :---: | :--- | :--- |
 | `MODEL` | — | *(required)* | Model name in `~/.metal-lm/models` or path to directory |
-| `--host` | `-H` | `127.0.0.1` | Bind address (local loopback by default) |
+| `--host` | `-H` | `127.0.0.1` | Bind address (local loopback by default; warns if non-loopback without auth) |
 | `--port` | `-p` | `8080` | Listening TCP port |
-| `--max-ctx` | — | `16384` | Persistent KV cache maximum context length |
+| `--max-ctx` | — | `16384` | Persistent KV cache maximum context length per slot |
 | `--max-tokens` | `-n` | `2048` | Default `max_tokens` when omitted by the client |
+| `--kv-slots` | — | `1` | Number of prefix-routed persistent KV cache slots |
+| `--max-queue` | — | `32` | Max queued requests before returning HTTP `503` (`server_overloaded`) |
 | `--served-model-name` | — | `<folder name>` | Model ID advertised on `GET /v1/models` |
-| `--api-key` | — | `None` | Optional Bearer token enforced on `/v1/*` routes |
+| `--api-key` | — | `$METAL_LM_API_KEY` | Optional Bearer token enforced on `/v1/*` and `/metrics` |
+| `--cors-origin` | — | `*` | Allowed CORS origin (repeatable) |
 | `--telemetry-log` | — | `None` | Write per-token telemetry events to JSONL file |
 | `--log-level` | — | `info` | Uvicorn log level (`info`, `warning`, `error`) |
 
@@ -202,10 +211,13 @@ metal-lm serve Qwen2.5-Coder-7B-Instruct-4bit --api-key my-secret --telemetry-lo
 
 | Method & Path | Description |
 | :--- | :--- |
-| `GET /health` | Server status, loaded model ID, Apple Silicon device, precision, and `max_ctx` |
+| `GET /health` | Readiness, loaded model ID, Apple Silicon device, `kv_slots`, queue depth, and uptime |
+| `GET /metrics` | Prometheus text exposition metrics (requests, tokens, KV usage, Metal & RSS bytes) |
 | `GET /v1/models` | OpenAI `ModelList` advertising the loaded model and context window |
-| `POST /v1/chat/completions` | OpenAI Chat Completions (`stream: true/false`, `tools`, `tool_choice`, `stream_options.include_usage`, `cached_tokens`) |
-| `POST /v1/completions` | OpenAI legacy raw text completions (`stream: true/false`) |
+| `GET /v1/models/{id}` | Retrieve single OpenAI `Model` object (`404` if unknown) |
+| `POST /v1/chat/completions` | OpenAI Chat Completions (`stream`, `tools`, `tool_choice`, `min_p`, `stream_options.include_usage`, `cached_tokens`) |
+| `POST /v1/completions` | OpenAI legacy raw text completions (`stream`, `min_p`, `stream_options.include_usage`) |
+| `POST /v1/decisions` | Single-pass bidirectional decision scoring (`{state, questions, temperature?}`) |
 | `GET /v1/telemetry` | Live Metal GPU allocation, Mach `phys_footprint`, KV utilization, and latency stats |
 
 #### Connecting `pi` (`~/.pi/agent/models.json`)
@@ -306,13 +318,21 @@ metal-lm pull nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16 --quantize 4 --drop-so
 | `--group-size` | `-g` | `64` | Group size when `--quantize` is set (`32`, `64`, `128`) |
 | `--drop-source` | — | `False` | Delete the unquantized download directory after `--quantize` finishes |
 
-### `metal-lm models`
+### `metal-lm catalog`, `metal-lm models`, `metal-lm rm`, & `metal-lm doctor`
 
-Lists all locally downloaded model directories in `~/.metal-lm/models` (or `METAL_LM_MODELS_DIR` / `--dir <path>`) with model type, precision (`BF16`, `Q4_G64`, etc.), disk footprint, and compatibility status.
+Discover hardware-compatible models, manage local models in `~/.metal-lm/models`, and verify Apple Silicon GPU / Metal readiness:
 
 ```bash
-metal-lm models
+metal-lm catalog                       # Curated models sized for your GPU working set
+metal-lm catalog --task code           # Filter by task: fast, chat, code, reasoning, moe, decision
+metal-lm catalog --ctx 16384 --all     # Size KV cache for 16K ctx and show larger models too
+metal-lm catalog --search qwen3        # Live HuggingFace Hub search filtered for your GPU
+metal-lm catalog --ram-gb 64 --json    # Simulate another Mac's RAM / emit JSON
+metal-lm doctor                        # Check GPU, working-set budget, libmetal_lm.dylib, and disk space
+metal-lm doctor --json                 # Machine-readable health output
+metal-lm models                        # List installed models in ~/.metal-lm/models
 metal-lm models --dir ./models
+metal-lm rm Qwen2.5-0.5B-Instruct --yes
 ```
 
 ---
@@ -332,7 +352,7 @@ Direct zero-Python C++ runner linking `libmetal_lm_core.a`:
   --max-tokens 128 --temp 0.0
 ```
 
-Flags: `--model`/`-m` *(required)*, `--prompt`/`-p`, `--system`/`-s`, `--raw`, `--max-tokens`/`-n` *(default `128`)*, `--max-ctx` *(default `4096`)*, `--temp` *(default `0.0`)*, `--top-k` *(default `40`)*, `--top-p` *(default `0.95`)*, `--repeat-penalty` *(default `1.0`)*, `--stop` *(repeatable)*, `--seed` *(default `42`)*, `--help`/`-h`.
+Flags: `--model`/`-m` *(required)*, `--prompt`/`-p`, `--system`/`-s`, `--raw`, `--max-tokens`/`-n` *(default `128`)*, `--max-ctx` *(default `4096`)*, `--temp` *(default `0.0`)*, `--top-k` *(default `40`)*, `--top-p` *(default `0.95`)*, `--min-p` *(default `0.0`)*, `--repeat-penalty` *(default `1.0`)*, `--stop` *(repeatable)*, `--seed` *(default `42`)*, `--help`/`-h`.
 
 ### `build/release/metal-lm-bench` ([src/cli/bench.cpp](../src/cli/bench.cpp))
 
@@ -353,11 +373,12 @@ Flags: `--model`/`-m <dir>`, `--e2e-only` (skip `memcpy_uint4` & GEMV microbench
 ## 3. Python Library API (`metal_lm`)
 
 Exported from [python/metal_lm/__init__.py](../python/metal_lm/__init__.py):
-- **Core Runtime:** `Engine`, `Session`, `EngineInfo`, `ChatMessage`, `GenOptions`, `GenStats`, `BenchResult`, `QuantizeResult`, `quantize_model`, `MetalLMError`
+- **Core Runtime:** `Engine`, `Session`, `EngineInfo`, `DeviceInfo`, `ChatMessage`, `GenOptions`, `GenStats`, `BenchResult`, `QuantizeResult`, `get_device_info`, `find_library_path`, `quantize_model`, `MetalLMError`
 - **Telemetry:** `TelemetrySnapshot`, `TelemetryRecorder`
 - **OpenAI Server & Tool Calling:** `create_app`, `format_openai_messages`, `ToolCallStreamParser`, `ParsedToolCall`
 - **Decision Scoring:** `DecisionConfig`, `PreparedQuestion`, `QuestionResult`, `prepare_decision_questions`, `evaluate_decisions`
-- **Hub & Model Store:** `get_models_dir`, `resolve_model_path`, `resolve_output_model_path`, `pull_model`, `list_local_models`, `check_config_compatibility`, `PullResult`, `LocalModelInfo`
+- **Hub & Model Store:** `get_models_dir`, `resolve_model_path`, `resolve_output_model_path`, `pull_model`, `list_local_models`, `remove_local_model`, `check_config_compatibility`, `PullResult`, `LocalModelInfo`
+- **Hardware Catalog:** `CURATED_CATALOG`, `CatalogModel`, `HardwareProfile`, `ModelRecommendation`, `VALID_TASKS`, `detect_hardware_profile`, `evaluate_catalog_model`, `recommend_models`, `search_hub_compatible_models`
 
 ```python
 from metal_lm import ChatMessage, Engine, GenOptions
@@ -441,6 +462,7 @@ Designed for direct FFI from **C, Rust (`bindgen`/`extern "C"`), Swift, or Go** 
 | Function | Signature Summary |
 | :--- | :--- |
 | `metal_lm_last_error` | `const char* metal_lm_last_error(void)` — thread-local last error string (empty if none) |
+| `metal_lm_get_device_info` | `int metal_lm_get_device_info(MetalLMDeviceInfo* out_info)` — queries Apple Silicon Metal GPU capabilities without loading a model |
 | `metal_lm_engine_load` | `MetalLMEngine* metal_lm_engine_load(const char* model_dir)` — returns `NULL` on error |
 | `metal_lm_engine_free` | `void metal_lm_engine_free(MetalLMEngine* engine)` |
 | `metal_lm_engine_get_info` | `int metal_lm_engine_get_info(const MetalLMEngine*, MetalLMEngineInfo*)` — returns `0` / `-1` |
@@ -450,6 +472,7 @@ Designed for direct FFI from **C, Rust (`bindgen`/`extern "C"`), Swift, or Go** 
 | `metal_lm_session_create` | `MetalLMSession* metal_lm_session_create(MetalLMEngine*, uint32_t max_ctx)` |
 | `metal_lm_session_free` | `void metal_lm_session_free(MetalLMSession*)` |
 | `metal_lm_session_reset` | `void metal_lm_session_reset(MetalLMSession*)` |
+| `metal_lm_session_cancel` | `void metal_lm_session_cancel(MetalLMSession*)` — thread-safe cooperative cancellation for in-flight prefill/decode |
 | `metal_lm_session_cached_tokens` | `uint32_t metal_lm_session_cached_tokens(const MetalLMSession*)` |
 | `metal_lm_session_kv_bytes` | `uint64_t metal_lm_session_kv_bytes(const MetalLMSession*)` |
 | `metal_lm_gen_options_default` | `void metal_lm_gen_options_default(MetalLMGenOptions* out_opts)` |

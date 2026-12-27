@@ -12,6 +12,7 @@
 #include <cerrno>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -28,8 +29,36 @@ const uint8_t* TensorView::host_bytes() const noexcept {
 
 namespace {
 
+constexpr uint64_t kMaxSafetensorsHeaderBytes = 256ull * 1024 * 1024;
+
 size_t align_up(size_t n, size_t align) {
+    if (align == 0 || n > std::numeric_limits<size_t>::max() - (align - 1)) {
+        throw std::overflow_error("size_t overflow aligning safetensors shard size");
+    }
     return (n + align - 1) & ~(align - 1);
+}
+
+size_t checked_tensor_bytes(const std::vector<int64_t>& shape, DType dtype, std::string_view name) {
+    const size_t elem_sz = dtype_size(dtype);
+    if (shape.empty()) {
+        return 0;
+    }
+    size_t n = 1;
+    for (int64_t d : shape) {
+        if (d < 0) {
+            throw std::runtime_error("Negative dimension in safetensors tensor: " + std::string(name));
+        }
+        const size_t ud = static_cast<size_t>(d);
+        if (ud == 0) return 0;
+        if (n > std::numeric_limits<size_t>::max() / ud) {
+            throw std::runtime_error("Dimension overflow in safetensors tensor: " + std::string(name));
+        }
+        n *= ud;
+    }
+    if (n > std::numeric_limits<size_t>::max() / elem_sz) {
+        throw std::runtime_error("Byte size overflow in safetensors tensor: " + std::string(name));
+    }
+    return n * elem_sz;
 }
 
 DType parse_safetensors_dtype(std::string_view dt) {
@@ -38,7 +67,8 @@ DType parse_safetensors_dtype(std::string_view dt) {
     if (dt == "BF16") return DType::BF16;
     if (dt == "I32")  return DType::I32;
     if (dt == "U32")  return DType::U32;
-    if (dt == "U8")   return DType::U8;
+    if (dt == "U8")      return DType::U8;
+    if (dt == "F8_E4M3") return DType::F8_E4M3;
     throw std::runtime_error("Unsupported safetensors dtype: " + std::string(dt));
 }
 
@@ -48,6 +78,30 @@ std::string read_file_str(const std::filesystem::path& p) {
     std::ostringstream ss;
     ss << in.rdbuf();
     return ss.str();
+}
+
+std::filesystem::path resolve_safe_shard_path(const std::filesystem::path& model_dir,
+                                              const std::string& shard_rel) {
+    std::filesystem::path rel(shard_rel);
+    if (rel.empty() || rel.is_absolute()) {
+        throw std::runtime_error("Invalid shard path in weight_map: " + shard_rel);
+    }
+    for (const auto& part : rel) {
+        if (part == "..") {
+            throw std::runtime_error("Path traversal rejected in weight_map: " + shard_rel);
+        }
+    }
+    const auto base_dir = std::filesystem::weakly_canonical(model_dir);
+    const auto candidate = std::filesystem::weakly_canonical(model_dir / rel);
+    auto base_it = base_dir.begin();
+    auto cand_it = candidate.begin();
+    for (; base_it != base_dir.end(); ++base_it, ++cand_it) {
+        if (cand_it == candidate.end() || *cand_it != *base_it) {
+            throw std::runtime_error("Path traversal rejected in weight_map (escapes model_dir): " +
+                                     shard_rel);
+        }
+    }
+    return model_dir / rel;
 }
 
 } // namespace
@@ -70,12 +124,12 @@ void SafetensorsModel::load_shard(const metal::Device& device,
         throw std::runtime_error("fstat failed on: " + file_path.string());
     }
 
-    const size_t file_size = static_cast<size_t>(st.st_size);
-    if (file_size < 8) {
+    if (st.st_size < 8) {
         ::close(fd);
         throw std::runtime_error("Safetensors file too small: " + file_path.string());
     }
 
+    const size_t file_size = static_cast<size_t>(st.st_size);
     const size_t page_size = device.info().page_size;
     const size_t mapped_len = align_up(file_size, page_size);
 
@@ -86,6 +140,18 @@ void SafetensorsModel::load_shard(const metal::Device& device,
                                  "': " + std::strerror(errno));
     }
 
+    // Ensure mmap is unmapped if wrap_nocopy throws before taking ownership.
+    struct MmapGuard {
+        void* ptr;
+        size_t len;
+        bool active = true;
+        ~MmapGuard() {
+            if (active && ptr && ptr != MAP_FAILED) {
+                ::munmap(ptr, len);
+            }
+        }
+    } map_guard{mapped, mapped_len, true};
+
     // Advise sequential access for initial warmup if needed; normal is best for random tensor reads.
     ::madvise(mapped, file_size, MADV_WILLNEED);
 
@@ -94,11 +160,13 @@ void SafetensorsModel::load_shard(const metal::Device& device,
         device.wrap_nocopy(mapped, mapped_len, [mapped, mapped_len]() {
             ::munmap(mapped, mapped_len);
         }));
+    map_guard.active = false;
 
-    // Parse 8-byte little-endian header length.
+    // Parse 8-byte little-endian header length (overflow-safe).
     uint64_t header_len = 0;
     std::memcpy(&header_len, mapped, sizeof(uint64_t));
-    if (header_len == 0 || 8 + header_len > file_size) {
+    if (header_len == 0 || header_len > kMaxSafetensorsHeaderBytes ||
+        header_len > file_size - 8u) {
         throw std::runtime_error("Invalid safetensors header length in: " + file_path.string());
     }
 
@@ -154,19 +222,32 @@ void SafetensorsModel::load_shard(const metal::Device& device,
         size_t sidx = 0, smax = 0;
         yyjson_val* dim_v = nullptr;
         yyjson_arr_foreach(shape_v, sidx, smax, dim_v) {
-            tv.shape.push_back(static_cast<int64_t>(yyjson_get_sint(dim_v)));
+            if (!yyjson_is_uint(dim_v)) {
+                throw std::runtime_error("Invalid negative or non-integer dimension for tensor: " +
+                                         std::string(name));
+            }
+            const uint64_t d = yyjson_get_uint(dim_v);
+            if (d > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+                throw std::runtime_error("Dimension overflows int64 for tensor: " + std::string(name));
+            }
+            tv.shape.push_back(static_cast<int64_t>(d));
         }
 
-        const uint64_t begin_off = yyjson_get_uint(yyjson_arr_get(offsets_v, 0));
-        const uint64_t end_off = yyjson_get_uint(yyjson_arr_get(offsets_v, 1));
-        if (end_off < begin_off || data_offset + end_off > file_size) {
+        yyjson_val* off0_v = yyjson_arr_get(offsets_v, 0);
+        yyjson_val* off1_v = yyjson_arr_get(offsets_v, 1);
+        if (!yyjson_is_uint(off0_v) || !yyjson_is_uint(off1_v)) {
+            throw std::runtime_error("Invalid non-uint data_offsets for tensor: " + std::string(name));
+        }
+        const uint64_t begin_off = yyjson_get_uint(off0_v);
+        const uint64_t end_off = yyjson_get_uint(off1_v);
+        if (end_off < begin_off || end_off > file_size - data_offset) {
             throw std::runtime_error("Out-of-bounds data_offsets for tensor: " + std::string(name));
         }
 
         tv.byte_offset = data_offset + static_cast<size_t>(begin_off);
         tv.byte_size = static_cast<size_t>(end_off - begin_off);
 
-        const size_t expected_bytes = tv.numel() * dtype_size(tv.dtype);
+        const size_t expected_bytes = checked_tensor_bytes(tv.shape, tv.dtype, name);
         if (tv.byte_size != expected_bytes) {
             throw std::runtime_error("Tensor byte_size mismatch for '" + std::string(name) +
                                      "': header=" + std::to_string(tv.byte_size) +
@@ -186,7 +267,10 @@ void SafetensorsModel::load_shard(const metal::Device& device,
             aligned_fallbacks_.push_back(std::move(aligned_buf));
         }
 
-        tensors_.emplace(std::string(name), std::move(tv));
+        auto [_, inserted] = tensors_.emplace(std::string(name), std::move(tv));
+        if (!inserted) {
+            throw std::runtime_error("Duplicate tensor name in safetensors: " + std::string(name));
+        }
     }
 
     Shard shard;
@@ -238,9 +322,43 @@ SafetensorsModel SafetensorsModel::load_from_dir(const metal::Device& device,
             }
         }
 
-        SafetensorsModel model;
+        std::vector<std::filesystem::path> resolved_shards;
+        resolved_shards.reserve(shard_files.size());
+        bool all_exist = !shard_files.empty();
         for (const auto& sf : shard_files) {
-            model.load_shard(device, model_dir / sf);
+            auto shard_path = resolve_safe_shard_path(model_dir, sf);
+            if (!std::filesystem::exists(shard_path)) {
+                all_exist = false;
+            }
+            resolved_shards.push_back(std::move(shard_path));
+        }
+
+        if (all_exist) {
+            SafetensorsModel model;
+            for (const auto& shard_path : resolved_shards) {
+                model.load_shard(device, shard_path);
+            }
+            return model;
+        }
+        // Some upstream quantized repos (e.g. mlx-community/gemma-3-12b-it-4bit) ship a
+        // stale index.json referencing pre-quantized shards; fall back to local *.safetensors.
+        std::vector<std::filesystem::path> found;
+        for (const auto& entry : std::filesystem::directory_iterator(model_dir)) {
+            if (entry.is_regular_file() && entry.path().extension() == ".safetensors") {
+                found.push_back(entry.path());
+            }
+        }
+        if (!found.empty()) {
+            std::sort(found.begin(), found.end());
+            SafetensorsModel model;
+            for (const auto& p : found) {
+                model.load_shard(device, p);
+            }
+            return model;
+        }
+        SafetensorsModel model;
+        for (const auto& shard_path : resolved_shards) {
+            model.load_shard(device, shard_path);
         }
         return model;
     }

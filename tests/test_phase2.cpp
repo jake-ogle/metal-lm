@@ -20,12 +20,12 @@
 
 namespace {
 
-struct RmsNormParams { uint32_t rows; uint32_t hidden_size; float eps; };
+struct RmsNormParams { uint32_t rows; uint32_t hidden_size; float eps; float weight_offset; };
 struct RopeParams { uint32_t seq_len; uint32_t num_heads; uint32_t head_dim; uint32_t pos_offset; };
-struct RopeKvParams { uint32_t seq_len; uint32_t num_q_heads; uint32_t num_kv_heads; uint32_t head_dim; uint32_t max_seq_len; uint32_t pos_offset; float rope_mscale; float attn_scale_beta; uint32_t orig_max_pos; };
+struct RopeKvParams { uint32_t seq_len; uint32_t num_q_heads; uint32_t num_kv_heads; uint32_t head_dim; uint32_t max_seq_len; uint32_t pos_offset; float rope_mscale; float attn_scale_beta; uint32_t orig_max_pos; uint32_t rotary_dim; };
 struct KvAppendParams { uint32_t seq_len; uint32_t num_kv_heads; uint32_t head_dim; uint32_t max_seq_len; uint32_t pos_offset; };
-struct AttentionParams { uint32_t seq_len; uint32_t num_q_heads; uint32_t num_kv_heads; uint32_t head_dim; uint32_t max_seq_len; uint32_t pos_offset; float scale; uint32_t is_causal; };
-struct AttentionSplitParams { uint32_t num_q_heads; uint32_t num_kv_heads; uint32_t head_dim; uint32_t max_seq_len; uint32_t kv_len; uint32_t num_splits; float scale; };
+struct AttentionParams { uint32_t seq_len; uint32_t num_q_heads; uint32_t num_kv_heads; uint32_t head_dim; uint32_t max_seq_len; uint32_t pos_offset; float scale; uint32_t is_causal; uint32_t window_size; float softcap; };
+struct AttentionSplitParams { uint32_t num_q_heads; uint32_t num_kv_heads; uint32_t head_dim; uint32_t max_seq_len; uint32_t kv_len; uint32_t num_splits; float scale; uint32_t window_size; float softcap; };
 struct GemmParams { uint32_t M; uint32_t N; uint32_t K; uint32_t has_bias; };
 
 #define CHECK(cond)                                                              \
@@ -59,7 +59,7 @@ void test_rmsnorm(metal_lm::metal::Device& dev, metal_lm::metal::ShaderRegistry&
         enc.set_buffer(0, x);
         enc.set_buffer(1, w);
         enc.set_buffer(2, out);
-        enc.set_value(3, RmsNormParams{R, H, eps});
+        enc.set_value(3, RmsNormParams{R, H, eps, 0.0f});
         enc.dispatch_threadgroups({R, 1, 1}, {256, 1, 1});
     }
     cb.commit();
@@ -175,7 +175,7 @@ void test_gqa_causal_attention(metal_lm::metal::Device& dev, metal_lm::metal::Sh
         enc.set_buffer(1, kc);
         enc.set_buffer(2, vc);
         enc.set_buffer(3, out);
-        enc.set_value(4, AttentionParams{T, QH, KVH, D, MAX_S, 0u, scale, 1u});
+        enc.set_value(4, AttentionParams{T, QH, KVH, D, MAX_S, 0u, scale, 1u, 0u, 0.0f});
         enc.dispatch_threadgroups({QH, T, 1}, {32, 4, 1});
     }
     cb.commit();
@@ -256,7 +256,7 @@ void test_gqa_bidirectional_attention(metal_lm::metal::Device& dev,
         enc.set_buffer(1, kc);
         enc.set_buffer(2, vc);
         enc.set_buffer(3, out);
-        enc.set_value(4, AttentionParams{T, QH, KVH, D, MAX_S, 0u, scale, /*is_causal=*/0u});
+        enc.set_value(4, AttentionParams{T, QH, KVH, D, MAX_S, 0u, scale, /*is_causal=*/0u, 0u, 0.0f});
         enc.dispatch_threadgroups({QH, T, 1}, {32, 4, 1});
     }
     cb.commit();
@@ -341,7 +341,7 @@ void test_rope_llama4_scaling(metal_lm::metal::Device& dev,
         enc.set_buffer(3, kc);
         enc.set_buffer(4, vc);
         enc.set_buffer(5, inv_f);
-        enc.set_value(6, RopeKvParams{T, QH, KVH, D, MAX_S, POS_OFF, mscale, beta, orig_max});
+        enc.set_value(6, RopeKvParams{T, QH, KVH, D, MAX_S, POS_OFF, mscale, beta, orig_max, D});
         enc.dispatch_threads({HALF_D, QH + KVH, T}, {32, 1, 1});
     }
     cb.commit();
@@ -398,7 +398,7 @@ void test_gqa_decode_split_k(metal_lm::metal::Device& dev,
         vp[i] = metal_lm::fp32_to_bf16(dist(rng));
     }
 
-    const AttentionSplitParams sp{QH, KVH, D, MAX_S, KV_LEN, SPLITS, scale};
+    const AttentionSplitParams sp{QH, KVH, D, MAX_S, KV_LEN, SPLITS, scale, 0u, 0.0f};
     auto cb = dev.create_command_buffer();
     {
         auto enc = cb.begin_compute();
@@ -503,7 +503,7 @@ void test_prefill_tiled_attention(metal_lm::metal::Device& dev,
             enc.set_buffer(1, kc);
             enc.set_buffer(2, vc);
             enc.set_buffer(3, out);
-            enc.set_value(4, AttentionParams{T, QH, KVH, D, MAX_S, POS_OFF, scale, is_causal});
+            enc.set_value(4, AttentionParams{T, QH, KVH, D, MAX_S, POS_OFF, scale, is_causal, 0u, 0.0f});
             enc.dispatch_threadgroups({QH, (T + 7u) / 8u, 1}, {32, 8, 1});
         }
         cb.commit();

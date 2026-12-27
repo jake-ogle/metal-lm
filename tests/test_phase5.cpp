@@ -56,6 +56,7 @@ struct QuantGemmParams {
 struct QuantEmbedParams {
     uint32_t hidden_size;
     uint32_t group_size;
+    float scale;
 };
 
 inline uint32_t ceil_div(uint32_t a, uint32_t b) {
@@ -337,7 +338,7 @@ void test_qembedding_kernel(metal_lm::metal::Device& dev,
         enc.set_buffer(2, buf_b);
         enc.set_buffer(3, buf_toks);
         enc.set_buffer(4, buf_out);
-        enc.set_value(5, QuantEmbedParams{H, group_size});
+        enc.set_value(5, QuantEmbedParams{H, group_size, 1.0f});
         enc.dispatch_threads({packed_H, static_cast<uint32_t>(toks.size()), 1},
                              {std::min(packed_H, 256u), 1, 1});
     }

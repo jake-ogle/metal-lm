@@ -57,28 +57,47 @@ class DecisionConfig:
         if not dec_path.exists():
             return cls()
         raw = json.loads(dec_path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            raise MetalLMError(f"Invalid decision.json in '{model_dir}': expected JSON object.")
         labels = raw.get("labels") or {
             "choice": list(DEFAULT_LABELS_ALPHANUM),
             "score": list(DEFAULT_LABELS_ALPHANUM),
             "noul": ["A", "B"],
         }
+        raw_temps = raw.get("temperature") or {}
+        if not isinstance(raw_temps, dict):
+            raise MetalLMError(f"Invalid decision.json in '{model_dir}': 'temperature' must be an object.")
         temperature = {
             "choice": 1.0,
             "score": 1.0,
             "noul": 1.0,
-            **(raw.get("temperature") or {}),
+            **raw_temps,
         }
+        parsed_temps: dict[str, float] = {}
+        for k, v in temperature.items():
+            fv = float(v)
+            if not math.isfinite(fv) or fv <= 0.0:
+                raise MetalLMError(
+                    f"Invalid decision.json in '{model_dir}': temperature['{k}'] must be finite and positive."
+                )
+            parsed_temps[k] = fv
+        max_input_tokens = int(raw.get("max_input_tokens", 131072))
+        readout_token_id = int(raw.get("readout_token_id", 100))
+        if max_input_tokens <= 0:
+            raise MetalLMError(f"Invalid decision.json in '{model_dir}': max_input_tokens must be > 0.")
+        if readout_token_id < 0:
+            raise MetalLMError(f"Invalid decision.json in '{model_dir}': readout_token_id must be >= 0.")
+        state_end_raw = raw.get("state_end_token_id")
+        state_end_id = int(state_end_raw) if state_end_raw is not None else None
+        if state_end_id is not None and state_end_id < 0:
+            raise MetalLMError(f"Invalid decision.json in '{model_dir}': state_end_token_id must be >= 0.")
         return cls(
             labels=labels,
-            temperature={k: float(v) for k, v in temperature.items()},
+            temperature=parsed_temps,
             noul_options=list(raw.get("noul_options") or ["false", "true"]),
-            max_input_tokens=int(raw.get("max_input_tokens", 131072)),
-            readout_token_id=int(raw.get("readout_token_id", 100)),
-            state_end_token_id=(
-                int(raw["state_end_token_id"])
-                if raw.get("state_end_token_id") is not None
-                else None
-            ),
+            max_input_tokens=max_input_tokens,
+            readout_token_id=readout_token_id,
+            state_end_token_id=state_end_id,
         )
 
 
@@ -109,9 +128,15 @@ class QuestionResult:
 
 
 def _softmax(logits: list[float]) -> list[float]:
+    if not logits:
+        raise MetalLMError("Cannot compute softmax over empty logits.")
+    if any(not math.isfinite(x) for x in logits):
+        raise MetalLMError("Model returned non-finite decision logits.")
     m = max(logits)
     exps = [math.exp(x - m) for x in logits]
     s = sum(exps)
+    if s <= 0.0 or not math.isfinite(s):
+        raise MetalLMError("Softmax normalization produced a non-finite sum.")
     return [e / s for e in exps]
 
 
@@ -134,6 +159,8 @@ def _normalize_questions(
             raise MetalLMError(
                 f"Question '{name}': type must be 'choice', 'noul', or 'score', and 'instructions' is required."
             )
+        if not isinstance(q["instructions"], str) or not q["instructions"].strip():
+            raise MetalLMError(f"Question '{name}': 'instructions' must be a non-empty string.")
         criteria = q.get("criteria")
         if kind == "noul":
             if criteria is not None and (
@@ -206,7 +233,19 @@ def prepare_decision_questions(
         state_body_ids = engine.encode(state_json, parse_special=False)
         state_prefix_ids = prefix_ids + state_body_ids + [config.state_end_token_id]
 
+    vocab_size = getattr(engine.info, "vocab_size", 0)
+    if vocab_size > 0 and config.readout_token_id >= vocab_size:
+        raise MetalLMError(
+            f"readout_token_id ({config.readout_token_id}) exceeds vocab_size ({vocab_size})."
+        )
+    if vocab_size > 0 and config.state_end_token_id is not None and config.state_end_token_id >= vocab_size:
+        raise MetalLMError(
+            f"state_end_token_id ({config.state_end_token_id}) exceeds vocab_size ({vocab_size})."
+        )
+
     limit = min(config.max_input_tokens, engine.info.max_position_embeddings)
+    if limit <= 0:
+        raise MetalLMError("Decision model context limit must be positive.")
     prepared: list[PreparedQuestion] = []
 
     for q in questions:

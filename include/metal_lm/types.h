@@ -16,6 +16,7 @@ enum class DType : uint8_t {
     I32 = 3,
     U32 = 4,
     U8 = 5,
+    F8_E4M3 = 6,
 };
 
 constexpr size_t dtype_size(DType dt) {
@@ -26,6 +27,7 @@ constexpr size_t dtype_size(DType dt) {
         case DType::I32:  return 4;
         case DType::U32:  return 4;
         case DType::U8:   return 1;
+        case DType::F8_E4M3: return 1;
     }
     return 0;
 }
@@ -38,6 +40,7 @@ constexpr std::string_view dtype_name(DType dt) {
         case DType::I32:  return "I32";
         case DType::U32:  return "U32";
         case DType::U8:   return "U8";
+        case DType::F8_E4M3: return "F8_E4M3";
     }
     return "UNKNOWN";
 }

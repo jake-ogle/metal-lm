@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <span>
 #include <vector>
@@ -104,7 +105,11 @@ public:
 
     // Runs forward pass for `token_ids` starting at `kv_cache.seq_len()`,
     // updates `kv_cache`, and writes FP32 logits for the last token into `logits()`.
-    ForwardStats forward(std::span<const uint32_t> token_ids, KVCache& kv_cache);
+    // If `should_cancel` returns true between prefill chunks, stops early and leaves
+    // `kv_cache` consistent with the completed chunks.
+    ForwardStats forward(std::span<const uint32_t> token_ids,
+                         KVCache& kv_cache,
+                         const std::function<bool()>& should_cancel = {});
 
     // Convenience overload for single-token decode.
     ForwardStats forward_token(uint32_t token_id, KVCache& kv_cache) {
@@ -126,11 +131,24 @@ private:
         const TensorView* k_bias = nullptr;
         QuantLinearWeight v_proj;
         const TensorView* v_bias = nullptr;
+        const TensorView* q_norm = nullptr;
+        const TensorView* k_norm = nullptr;
         QuantLinearWeight o_proj;
+        const TensorView* o_bias = nullptr;
         TensorView post_attention_layernorm;
+        const TensorView* pre_feedforward_layernorm = nullptr;
+        const TensorView* post_feedforward_layernorm = nullptr;
+        // Dense MLP weights
         QuantLinearWeight gate_proj;
         QuantLinearWeight up_proj;
         QuantLinearWeight down_proj;
+        const TensorView* down_bias = nullptr;
+        // MoE weights (stacked 3D [E, N, K_packed])
+        bool is_moe = false;
+        QuantLinearWeight moe_router;
+        QuantLinearWeight moe_gate_proj;
+        QuantLinearWeight moe_up_proj;
+        QuantLinearWeight moe_down_proj;
     };
 
     struct QuantPipelines {
@@ -139,25 +157,36 @@ private:
         const metal::ComputePipeline* linear_gemv_f32 = nullptr;
         const metal::ComputePipeline* qkv_gemv = nullptr;
         const metal::ComputePipeline* gate_up_swiglu_gemv = nullptr;
+        const metal::ComputePipeline* gate_up_geglu_gemv = nullptr;
         const metal::ComputePipeline* linear_gemm = nullptr;
+        const metal::ComputePipeline* moe_gate_up_act_gemv = nullptr;
+        const metal::ComputePipeline* moe_down_gemv = nullptr;
     };
 
     struct Pipelines {
         const metal::ComputePipeline* embedding = nullptr;
         const metal::ComputePipeline* rmsnorm = nullptr;
         const metal::ComputePipeline* add_rmsnorm = nullptr;
+        const metal::ComputePipeline* head_rmsnorm = nullptr;
         const metal::ComputePipeline* rope_kv_append = nullptr;
         const metal::ComputePipeline* attention = nullptr;
         const metal::ComputePipeline* attention_decode_gqa_split = nullptr;
         const metal::ComputePipeline* attention_decode_gqa_reduce = nullptr;
         const metal::ComputePipeline* attention_prefill_tiled = nullptr;
         const metal::ComputePipeline* swiglu = nullptr;
+        const metal::ComputePipeline* geglu = nullptr;
+        const metal::ComputePipeline* softcap_f32 = nullptr;
         const metal::ComputePipeline* add_inplace = nullptr;
         const metal::ComputePipeline* linear_gemv = nullptr;
         const metal::ComputePipeline* linear_gemv_f32 = nullptr;
         const metal::ComputePipeline* qkv_gemv = nullptr;
         const metal::ComputePipeline* gate_up_swiglu_gemv = nullptr;
+        const metal::ComputePipeline* gate_up_geglu_gemv = nullptr;
         const metal::ComputePipeline* linear_gemm = nullptr;
+        const metal::ComputePipeline* moe_router_topk = nullptr;
+        const metal::ComputePipeline* moe_gate_up_act_gemv = nullptr;
+        const metal::ComputePipeline* moe_down_gemv = nullptr;
+        const metal::ComputePipeline* moe_weighted_reduce = nullptr;
         QuantPipelines q4;
         QuantPipelines q8;
     };
@@ -172,6 +201,16 @@ private:
     QuantLinearWeight load_linear_weight(const std::string& prefix,
                                          uint32_t expected_N,
                                          uint32_t expected_K);
+    QuantLinearWeight slice_linear_rows(const QuantLinearWeight& src,
+                                        uint32_t row_offset,
+                                        uint32_t row_count,
+                                        uint32_t K) const;
+    QuantLinearWeight load_stacked_moe_weight(const std::string& switch_prefix,
+                                              const std::string& experts_prefix,
+                                              const std::string& proj_name,
+                                              uint32_t E,
+                                              uint32_t expected_N,
+                                              uint32_t expected_K);
     void init_weights();
     void init_pipelines();
     void init_rope_inv_freq();
@@ -197,6 +236,10 @@ private:
                                       const LayerWeights& lw,
                                       uint32_t I,
                                       uint32_t H) const;
+    void encode_moe(metal::ComputeEncoder& enc,
+                    const LayerWeights& lw,
+                    uint32_t T,
+                    uint32_t H) const;
     void encode_attention(metal::ComputeEncoder& enc,
                           uint32_t layer,
                           uint32_t T,
@@ -216,9 +259,11 @@ private:
     TensorView final_norm_;
     QuantLinearWeight lm_head_;
     std::vector<LayerWeights> layers_;
+    std::vector<std::unique_ptr<metal::Buffer>> owned_weight_bufs_;
     Pipelines pso_;
 
     std::unique_ptr<metal::Buffer> inv_freq_buf_;
+    std::unique_ptr<metal::Buffer> inv_freq_local_buf_;
     float rope_mscale_ = 1.0f;
     std::unique_ptr<metal::Buffer> dummy_bias_buf_;
     std::unique_ptr<metal::Buffer> logits_buf_;

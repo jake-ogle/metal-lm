@@ -18,8 +18,9 @@ struct AddedToken {
     bool normalized = false;
 };
 
-// Native C++20 Byte-Level BPE tokenizer parsing HuggingFace tokenizer.json directly.
-// Supports Qwen2/Qwen2.5, Llama 3/3.1/3.2, and compatible GPT-2 ByteLevel BPE tokenizers.
+// Native C++20 BPE tokenizer parsing HuggingFace tokenizer.json directly.
+// Supports ByteLevel BPE (Qwen2/2.5/3, Llama 3, Mistral3/Tekken) and
+// SentencePiece-style ByteFallback BPE (Gemma 2/3, Llama 2, Mistral).
 class Tokenizer {
 public:
     static Tokenizer load_from_file(const std::filesystem::path& tokenizer_json_path);
@@ -67,21 +68,35 @@ private:
     // Key: (uint64_t(left_id) << 32) | right_id -> {merge_rank, merged_id}
     std::unordered_map<uint64_t, MergeResult> merges_;
 
-    // Byte value [0..255] -> token ID of its GPT-2 byte-level Unicode character.
+    // Byte value [0..255] -> token ID (GPT-2 byte-level symbol or <0xXX> byte fallback).
     uint32_t byte_token_id_[256] = {};
+    bool has_byte_token_[256] = {};
     // Inverse GPT-2 byte-level Unicode codepoint [0..511] -> byte value or -1.
     int16_t cp_to_byte_[512] = {};
 
     enum class PreTokenizerKind : uint8_t {
         Cl100k = 0,
         Tekken = 1,
+        None = 2,
+        O200k = 3,
     };
 
     std::vector<AddedToken> added_tokens_;
-    std::vector<uint32_t> added_by_first_byte_[256];
+    int32_t added_single_byte_[256];
+    std::unordered_map<uint16_t, std::vector<uint32_t>> added_by_prefix2_;
+    bool use_byte_level_ = true;
+    bool ignore_merges_ = false;
+    bool byte_fallback_ = false;
+    bool decode_byte_fallback_ = false;
+    bool replace_space_with_metaspace_ = false;
+    bool prepend_metaspace_ = false;
+    bool decode_metaspace_ = false;
+    bool fuse_unk_ = false;
+    int32_t unk_token_id_ = -1;
     bool use_nfc_ = false;
     bool add_prefix_space_ = false;
-    uint32_t max_number_len_ = 1;  // 1 for Qwen2/Tekken (\p{N}), 3 for Llama-3 (\p{N}{1,3})
+    uint32_t max_number_len_ = 1;  // 1 for Qwen2/Tekken (\p{N}), 3 for Llama-3/o200k (\p{N}{1,3})
+    bool punct_includes_slash_ = true;  // Tekken and o200k_base use [\r\n/]*
     PreTokenizerKind pretokenizer_kind_ = PreTokenizerKind::Cl100k;
 };
 

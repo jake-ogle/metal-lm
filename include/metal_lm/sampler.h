@@ -11,6 +11,7 @@ struct SamplingParams {
     float temperature = 0.0f;         // 0.0 = greedy argmax
     uint32_t top_k = 40;              // 0 = disabled
     float top_p = 0.95f;              // 1.0 = disabled
+    float min_p = 0.0f;               // 0.0 = disabled (drops tokens with p < min_p * max_p)
     float repeat_penalty = 1.0f;      // 1.0 = disabled
     uint32_t repeat_last_n = 64;
     uint64_t seed = 42;
@@ -30,6 +31,7 @@ private:
     SamplingParams params_;
     std::mt19937_64 rng_;
     std::vector<std::pair<float, uint32_t>> candidates_;
+    std::vector<uint32_t> unique_recent_;
 };
 
 } // namespace metal_lm

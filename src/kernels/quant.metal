@@ -10,6 +10,14 @@
 // Inline Unpack + Group Dot-Product Helpers
 // ============================================================================
 
+inline float q_gelu_tanh(float x) {
+    // Avoid fast-math tanh overflow (exp(2z) = inf -> NaN) for |x| >= ~10.
+    if (x >= 8.0f) return x;
+    if (x <= -8.0f) return 0.0f;
+    constexpr float kSqrt2OverPi = 0.7978845608028654f;
+    return 0.5f * x * (1.0f + tanh(kSqrt2OverPi * (x + 0.044715f * x * x * x)));
+}
+
 inline float q4_dot16(uint2 wp, float4 x0, float4 x1, float4 x2, float4 x3,
                       float sx, float s, float b)
 {
@@ -87,7 +95,9 @@ inline void qembedding_impl(
     #pragma unroll
     for (uint i = 0u; i < PACK; ++i) {
         float q = float((word >> (i * BITS)) & MASK);
-        dst[i] = T(fma(q, s, b));
+        float val = fma(q, s, b);
+        if (p.scale != 1.0f) val *= p.scale;
+        dst[i] = T(val);
     }
 }
 
@@ -706,8 +716,8 @@ kernel void qqkv_gemv_q8_bf16(
 //    2 rows per SIMD-group (4 dot products sharing x and sx).
 // ============================================================================
 
-template <typename T, typename T4, uint BITS>
-inline void qgate_up_swiglu_gemv_impl(
+template <typename T, typename T4, uint BITS, bool USE_GELU>
+inline void qgate_up_act_gemv_impl(
     device const uint*        Wg_q,
     device const T*           Wg_s,
     device const T*           Wg_b,
@@ -841,9 +851,9 @@ inline void qgate_up_swiglu_gemv_impl(
     }
 
     if (lane_id == 0u) {
-        out[row0] = T((g0 / (1.0f + exp(-g0))) * u0);
+        out[row0] = USE_GELU ? T(q_gelu_tanh(g0) * u0) : T((g0 / (1.0f + exp(-g0))) * u0);
         if (has1) {
-            out[row0 + 1u] = T((g1 / (1.0f + exp(-g1))) * u1);
+            out[row0 + 1u] = USE_GELU ? T(q_gelu_tanh(g1) * u1) : T((g1 / (1.0f + exp(-g1))) * u1);
         }
     }
 }
@@ -863,8 +873,8 @@ kernel void qgate_up_swiglu_gemv_q4_f16(
     uint                      lane_id    [[thread_index_in_simdgroup]],
     uint                      sgs_per_tg [[simdgroups_per_threadgroup]])
 {
-    qgate_up_swiglu_gemv_impl<half, half4, 4u>(Wg_q, Wg_s, Wg_b, Wu_q, Wu_s, Wu_b, x, out, p,
-                                               tgpig, sg_id, lane_id, sgs_per_tg);
+    qgate_up_act_gemv_impl<half, half4, 4u, false>(Wg_q, Wg_s, Wg_b, Wu_q, Wu_s, Wu_b, x, out, p,
+                                                   tgpig, sg_id, lane_id, sgs_per_tg);
 }
 
 kernel void qgate_up_swiglu_gemv_q4_bf16(
@@ -882,8 +892,8 @@ kernel void qgate_up_swiglu_gemv_q4_bf16(
     uint                      lane_id    [[thread_index_in_simdgroup]],
     uint                      sgs_per_tg [[simdgroups_per_threadgroup]])
 {
-    qgate_up_swiglu_gemv_impl<bfloat, bfloat4, 4u>(Wg_q, Wg_s, Wg_b, Wu_q, Wu_s, Wu_b, x, out, p,
-                                                   tgpig, sg_id, lane_id, sgs_per_tg);
+    qgate_up_act_gemv_impl<bfloat, bfloat4, 4u, false>(Wg_q, Wg_s, Wg_b, Wu_q, Wu_s, Wu_b, x, out, p,
+                                                       tgpig, sg_id, lane_id, sgs_per_tg);
 }
 
 kernel void qgate_up_swiglu_gemv_q8_f16(
@@ -901,8 +911,8 @@ kernel void qgate_up_swiglu_gemv_q8_f16(
     uint                      lane_id    [[thread_index_in_simdgroup]],
     uint                      sgs_per_tg [[simdgroups_per_threadgroup]])
 {
-    qgate_up_swiglu_gemv_impl<half, half4, 8u>(Wg_q, Wg_s, Wg_b, Wu_q, Wu_s, Wu_b, x, out, p,
-                                               tgpig, sg_id, lane_id, sgs_per_tg);
+    qgate_up_act_gemv_impl<half, half4, 8u, false>(Wg_q, Wg_s, Wg_b, Wu_q, Wu_s, Wu_b, x, out, p,
+                                                   tgpig, sg_id, lane_id, sgs_per_tg);
 }
 
 kernel void qgate_up_swiglu_gemv_q8_bf16(
@@ -920,8 +930,84 @@ kernel void qgate_up_swiglu_gemv_q8_bf16(
     uint                      lane_id    [[thread_index_in_simdgroup]],
     uint                      sgs_per_tg [[simdgroups_per_threadgroup]])
 {
-    qgate_up_swiglu_gemv_impl<bfloat, bfloat4, 8u>(Wg_q, Wg_s, Wg_b, Wu_q, Wu_s, Wu_b, x, out, p,
-                                                   tgpig, sg_id, lane_id, sgs_per_tg);
+    qgate_up_act_gemv_impl<bfloat, bfloat4, 8u, false>(Wg_q, Wg_s, Wg_b, Wu_q, Wu_s, Wu_b, x, out, p,
+                                                       tgpig, sg_id, lane_id, sgs_per_tg);
+}
+
+kernel void qgate_up_geglu_gemv_q4_f16(
+    device const uint*        Wg_q       [[buffer(0)]],
+    device const half*        Wg_s       [[buffer(1)]],
+    device const half*        Wg_b       [[buffer(2)]],
+    device const uint*        Wu_q       [[buffer(3)]],
+    device const half*        Wu_s       [[buffer(4)]],
+    device const half*        Wu_b       [[buffer(5)]],
+    device const half*        x          [[buffer(6)]],
+    device half*              out        [[buffer(7)]],
+    constant QuantGemvParams& p          [[buffer(8)]],
+    uint                      tgpig      [[threadgroup_position_in_grid]],
+    uint                      sg_id      [[simdgroup_index_in_threadgroup]],
+    uint                      lane_id    [[thread_index_in_simdgroup]],
+    uint                      sgs_per_tg [[simdgroups_per_threadgroup]])
+{
+    qgate_up_act_gemv_impl<half, half4, 4u, true>(Wg_q, Wg_s, Wg_b, Wu_q, Wu_s, Wu_b, x, out, p,
+                                                  tgpig, sg_id, lane_id, sgs_per_tg);
+}
+
+kernel void qgate_up_geglu_gemv_q4_bf16(
+    device const uint*        Wg_q       [[buffer(0)]],
+    device const bfloat*      Wg_s       [[buffer(1)]],
+    device const bfloat*      Wg_b       [[buffer(2)]],
+    device const uint*        Wu_q       [[buffer(3)]],
+    device const bfloat*      Wu_s       [[buffer(4)]],
+    device const bfloat*      Wu_b       [[buffer(5)]],
+    device const bfloat*      x          [[buffer(6)]],
+    device bfloat*            out        [[buffer(7)]],
+    constant QuantGemvParams& p          [[buffer(8)]],
+    uint                      tgpig      [[threadgroup_position_in_grid]],
+    uint                      sg_id      [[simdgroup_index_in_threadgroup]],
+    uint                      lane_id    [[thread_index_in_simdgroup]],
+    uint                      sgs_per_tg [[simdgroups_per_threadgroup]])
+{
+    qgate_up_act_gemv_impl<bfloat, bfloat4, 4u, true>(Wg_q, Wg_s, Wg_b, Wu_q, Wu_s, Wu_b, x, out, p,
+                                                      tgpig, sg_id, lane_id, sgs_per_tg);
+}
+
+kernel void qgate_up_geglu_gemv_q8_f16(
+    device const uint*        Wg_q       [[buffer(0)]],
+    device const half*        Wg_s       [[buffer(1)]],
+    device const half*        Wg_b       [[buffer(2)]],
+    device const uint*        Wu_q       [[buffer(3)]],
+    device const half*        Wu_s       [[buffer(4)]],
+    device const half*        Wu_b       [[buffer(5)]],
+    device const half*        x          [[buffer(6)]],
+    device half*              out        [[buffer(7)]],
+    constant QuantGemvParams& p          [[buffer(8)]],
+    uint                      tgpig      [[threadgroup_position_in_grid]],
+    uint                      sg_id      [[simdgroup_index_in_threadgroup]],
+    uint                      lane_id    [[thread_index_in_simdgroup]],
+    uint                      sgs_per_tg [[simdgroups_per_threadgroup]])
+{
+    qgate_up_act_gemv_impl<half, half4, 8u, true>(Wg_q, Wg_s, Wg_b, Wu_q, Wu_s, Wu_b, x, out, p,
+                                                  tgpig, sg_id, lane_id, sgs_per_tg);
+}
+
+kernel void qgate_up_geglu_gemv_q8_bf16(
+    device const uint*        Wg_q       [[buffer(0)]],
+    device const bfloat*      Wg_s       [[buffer(1)]],
+    device const bfloat*      Wg_b       [[buffer(2)]],
+    device const uint*        Wu_q       [[buffer(3)]],
+    device const bfloat*      Wu_s       [[buffer(4)]],
+    device const bfloat*      Wu_b       [[buffer(5)]],
+    device const bfloat*      x          [[buffer(6)]],
+    device bfloat*            out        [[buffer(7)]],
+    constant QuantGemvParams& p          [[buffer(8)]],
+    uint                      tgpig      [[threadgroup_position_in_grid]],
+    uint                      sg_id      [[simdgroup_index_in_threadgroup]],
+    uint                      lane_id    [[thread_index_in_simdgroup]],
+    uint                      sgs_per_tg [[simdgroups_per_threadgroup]])
+{
+    qgate_up_act_gemv_impl<bfloat, bfloat4, 8u, true>(Wg_q, Wg_s, Wg_b, Wu_q, Wu_s, Wu_b, x, out, p,
+                                                      tgpig, sg_id, lane_id, sgs_per_tg);
 }
 
 // ============================================================================
@@ -1144,4 +1230,414 @@ kernel void qlinear_gemm_q8_bf16(
     threadgroup bfloat Ws[32 * 32];
     threadgroup float  Cs[32 * 32];
     qlinear_gemm_sg_impl<bfloat, 8u>(X, W_q, scales, biases, bias, Y, p, tg_pos, sg_id, lane_id, Xs, Ws, Cs);
+}
+
+// ============================================================================
+// 6. Quantized Stacked MoE Kernels (MLX Q4/Q8 3D [E, N, K_packed] weights)
+//    - qmoe_gate_up_act_gemv: fused gate+up+SwiGLU/GeGLU for all (token, top_k)
+//    - qmoe_down_gemv:        expert down projection for all (token, top_k)
+// ============================================================================
+
+template <typename T, typename T4, uint BITS>
+inline void qmoe_gate_up_act_gemv_impl(
+    device const uint*           Wg_q,
+    device const T*              Wg_s,
+    device const T*              Wg_b,
+    device const uint*           Wu_q,
+    device const T*              Wu_s,
+    device const T*              Wu_b,
+    device const T*              x,
+    device const uint*           expert_ids,
+    device T*                    out,
+    constant QuantMoeGemvParams& p,
+    uint3                        tgpig,
+    uint                         sg_id,
+    uint                         lane_id,
+    uint                         sgs_per_tg)
+{
+    constexpr uint ROWS_PER_SG = 2u;
+    const uint row0 = (tgpig.x * sgs_per_tg + sg_id) * ROWS_PER_SG;
+    const uint slot = tgpig.y;
+    const uint t    = tgpig.z;
+    if (row0 >= p.N || slot >= p.top_k) return;
+
+    const uint expert = expert_ids[static_cast<ulong>(t) * p.top_k + slot];
+    const bool has1 = (row0 + 1u) < p.N;
+    const uint num_groups = p.K / p.group_size;
+    const ulong expert_grp_stride = static_cast<ulong>(p.N) * num_groups;
+
+    device const T4* x_v = reinterpret_cast<device const T4*>(x + static_cast<ulong>(t) * p.K);
+
+    float g0 = 0.0f, g1 = 0.0f;
+    float u0 = 0.0f, u1 = 0.0f;
+
+    if (BITS == 4u) {
+        const uint packed_K = p.K >> 3u;
+        const uint packed_K2 = packed_K >> 1u;
+        const uint g_shift = ctz(p.group_size >> 4u);
+        const ulong expert_w_stride = static_cast<ulong>(p.N) * packed_K;
+
+        device const uint2* wg0 = reinterpret_cast<device const uint2*>(
+            Wg_q + static_cast<ulong>(expert) * expert_w_stride + static_cast<ulong>(row0) * packed_K);
+        device const uint2* wg1 = has1 ? reinterpret_cast<device const uint2*>(
+            Wg_q + static_cast<ulong>(expert) * expert_w_stride + static_cast<ulong>(row0 + 1u) * packed_K) : wg0;
+        device const uint2* wu0 = reinterpret_cast<device const uint2*>(
+            Wu_q + static_cast<ulong>(expert) * expert_w_stride + static_cast<ulong>(row0) * packed_K);
+        device const uint2* wu1 = has1 ? reinterpret_cast<device const uint2*>(
+            Wu_q + static_cast<ulong>(expert) * expert_w_stride + static_cast<ulong>(row0 + 1u) * packed_K) : wu0;
+
+        device const T* sg0 = Wg_s + static_cast<ulong>(expert) * expert_grp_stride + static_cast<ulong>(row0) * num_groups;
+        device const T* sg1 = has1 ? (sg0 + num_groups) : sg0;
+        device const T* bg0 = Wg_b + static_cast<ulong>(expert) * expert_grp_stride + static_cast<ulong>(row0) * num_groups;
+        device const T* bg1 = has1 ? (bg0 + num_groups) : bg0;
+        device const T* su0 = Wu_s + static_cast<ulong>(expert) * expert_grp_stride + static_cast<ulong>(row0) * num_groups;
+        device const T* su1 = has1 ? (su0 + num_groups) : su0;
+        device const T* bu0 = Wu_b + static_cast<ulong>(expert) * expert_grp_stride + static_cast<ulong>(row0) * num_groups;
+        device const T* bu1 = has1 ? (bu0 + num_groups) : bu0;
+
+        for (uint w2_idx = lane_id; w2_idx < packed_K2; w2_idx += 32u) {
+            const uint g = w2_idx >> g_shift;
+            const uint x_idx = w2_idx << 2u;
+            const float4 x0 = float4(x_v[x_idx]);
+            const float4 x1 = float4(x_v[x_idx + 1u]);
+            const float4 x2 = float4(x_v[x_idx + 2u]);
+            const float4 x3 = float4(x_v[x_idx + 3u]);
+            const float4 xsum4 = (x0 + x1) + (x2 + x3);
+            const float sx = (xsum4.x + xsum4.y) + (xsum4.z + xsum4.w);
+
+            g0 += q4_dot16(wg0[w2_idx], x0, x1, x2, x3, sx, float(sg0[g]), float(bg0[g]));
+            u0 += q4_dot16(wu0[w2_idx], x0, x1, x2, x3, sx, float(su0[g]), float(bu0[g]));
+            if (has1) {
+                g1 += q4_dot16(wg1[w2_idx], x0, x1, x2, x3, sx, float(sg1[g]), float(bg1[g]));
+                u1 += q4_dot16(wu1[w2_idx], x0, x1, x2, x3, sx, float(su1[g]), float(bu1[g]));
+            }
+        }
+    } else {
+        const uint packed_K = p.K >> 2u;
+        const uint packed_K2 = packed_K >> 1u;
+        const uint g_shift = ctz(p.group_size >> 3u);
+        const ulong expert_w_stride = static_cast<ulong>(p.N) * packed_K;
+
+        device const uint2* wg0 = reinterpret_cast<device const uint2*>(
+            Wg_q + static_cast<ulong>(expert) * expert_w_stride + static_cast<ulong>(row0) * packed_K);
+        device const uint2* wg1 = has1 ? reinterpret_cast<device const uint2*>(
+            Wg_q + static_cast<ulong>(expert) * expert_w_stride + static_cast<ulong>(row0 + 1u) * packed_K) : wg0;
+        device const uint2* wu0 = reinterpret_cast<device const uint2*>(
+            Wu_q + static_cast<ulong>(expert) * expert_w_stride + static_cast<ulong>(row0) * packed_K);
+        device const uint2* wu1 = has1 ? reinterpret_cast<device const uint2*>(
+            Wu_q + static_cast<ulong>(expert) * expert_w_stride + static_cast<ulong>(row0 + 1u) * packed_K) : wu0;
+
+        device const T* sg0 = Wg_s + static_cast<ulong>(expert) * expert_grp_stride + static_cast<ulong>(row0) * num_groups;
+        device const T* sg1 = has1 ? (sg0 + num_groups) : sg0;
+        device const T* bg0 = Wg_b + static_cast<ulong>(expert) * expert_grp_stride + static_cast<ulong>(row0) * num_groups;
+        device const T* bg1 = has1 ? (bg0 + num_groups) : bg0;
+        device const T* su0 = Wu_s + static_cast<ulong>(expert) * expert_grp_stride + static_cast<ulong>(row0) * num_groups;
+        device const T* su1 = has1 ? (su0 + num_groups) : su0;
+        device const T* bu0 = Wu_b + static_cast<ulong>(expert) * expert_grp_stride + static_cast<ulong>(row0) * num_groups;
+        device const T* bu1 = has1 ? (bu0 + num_groups) : bu0;
+
+        for (uint w2_idx = lane_id; w2_idx < packed_K2; w2_idx += 32u) {
+            const uint g = w2_idx >> g_shift;
+            const uint x_idx = w2_idx << 1u;
+            const float4 x0 = float4(x_v[x_idx]);
+            const float4 x1 = float4(x_v[x_idx + 1u]);
+            const float4 xsum4 = x0 + x1;
+            const float sx = (xsum4.x + xsum4.y) + (xsum4.z + xsum4.w);
+
+            g0 += q8_dot8(wg0[w2_idx], x0, x1, sx, float(sg0[g]), float(bg0[g]));
+            u0 += q8_dot8(wu0[w2_idx], x0, x1, sx, float(su0[g]), float(bu0[g]));
+            if (has1) {
+                g1 += q8_dot8(wg1[w2_idx], x0, x1, sx, float(sg1[g]), float(bg1[g]));
+                u1 += q8_dot8(wu1[w2_idx], x0, x1, sx, float(su1[g]), float(bu1[g]));
+            }
+        }
+    }
+
+    g0 = simd_sum(g0);
+    u0 = simd_sum(u0);
+    if (has1) {
+        g1 = simd_sum(g1);
+        u1 = simd_sum(u1);
+    }
+
+    if (lane_id == 0u) {
+        device T* dst = out + (static_cast<ulong>(t) * p.top_k + slot) * p.N;
+        dst[row0] = (p.use_gelu != 0u) ? T(q_gelu_tanh(g0) * u0) : T((g0 / (1.0f + exp(-g0))) * u0);
+        if (has1) {
+            dst[row0 + 1u] = (p.use_gelu != 0u) ? T(q_gelu_tanh(g1) * u1) : T((g1 / (1.0f + exp(-g1))) * u1);
+        }
+    }
+}
+
+kernel void qmoe_gate_up_act_gemv_q4_f16(
+    device const uint*           Wg_q       [[buffer(0)]],
+    device const half*           Wg_s       [[buffer(1)]],
+    device const half*           Wg_b       [[buffer(2)]],
+    device const uint*           Wu_q       [[buffer(3)]],
+    device const half*           Wu_s       [[buffer(4)]],
+    device const half*           Wu_b       [[buffer(5)]],
+    device const half*           x          [[buffer(6)]],
+    device const uint*           expert_ids [[buffer(7)]],
+    device half*                 out        [[buffer(8)]],
+    constant QuantMoeGemvParams& p          [[buffer(9)]],
+    uint3                        tgpig      [[threadgroup_position_in_grid]],
+    uint                         sg_id      [[simdgroup_index_in_threadgroup]],
+    uint                         lane_id    [[thread_index_in_simdgroup]],
+    uint                         sgs_per_tg [[simdgroups_per_threadgroup]])
+{
+    qmoe_gate_up_act_gemv_impl<half, half4, 4u>(Wg_q, Wg_s, Wg_b, Wu_q, Wu_s, Wu_b, x, expert_ids, out, p,
+                                                tgpig, sg_id, lane_id, sgs_per_tg);
+}
+
+kernel void qmoe_gate_up_act_gemv_q4_bf16(
+    device const uint*           Wg_q       [[buffer(0)]],
+    device const bfloat*         Wg_s       [[buffer(1)]],
+    device const bfloat*         Wg_b       [[buffer(2)]],
+    device const uint*           Wu_q       [[buffer(3)]],
+    device const bfloat*         Wu_s       [[buffer(4)]],
+    device const bfloat*         Wu_b       [[buffer(5)]],
+    device const bfloat*         x          [[buffer(6)]],
+    device const uint*           expert_ids [[buffer(7)]],
+    device bfloat*               out        [[buffer(8)]],
+    constant QuantMoeGemvParams& p          [[buffer(9)]],
+    uint3                        tgpig      [[threadgroup_position_in_grid]],
+    uint                         sg_id      [[simdgroup_index_in_threadgroup]],
+    uint                         lane_id    [[thread_index_in_simdgroup]],
+    uint                         sgs_per_tg [[simdgroups_per_threadgroup]])
+{
+    qmoe_gate_up_act_gemv_impl<bfloat, bfloat4, 4u>(Wg_q, Wg_s, Wg_b, Wu_q, Wu_s, Wu_b, x, expert_ids, out, p,
+                                                    tgpig, sg_id, lane_id, sgs_per_tg);
+}
+
+kernel void qmoe_gate_up_act_gemv_q8_f16(
+    device const uint*           Wg_q       [[buffer(0)]],
+    device const half*           Wg_s       [[buffer(1)]],
+    device const half*           Wg_b       [[buffer(2)]],
+    device const uint*           Wu_q       [[buffer(3)]],
+    device const half*           Wu_s       [[buffer(4)]],
+    device const half*           Wu_b       [[buffer(5)]],
+    device const half*           x          [[buffer(6)]],
+    device const uint*           expert_ids [[buffer(7)]],
+    device half*                 out        [[buffer(8)]],
+    constant QuantMoeGemvParams& p          [[buffer(9)]],
+    uint3                        tgpig      [[threadgroup_position_in_grid]],
+    uint                         sg_id      [[simdgroup_index_in_threadgroup]],
+    uint                         lane_id    [[thread_index_in_simdgroup]],
+    uint                         sgs_per_tg [[simdgroups_per_threadgroup]])
+{
+    qmoe_gate_up_act_gemv_impl<half, half4, 8u>(Wg_q, Wg_s, Wg_b, Wu_q, Wu_s, Wu_b, x, expert_ids, out, p,
+                                                tgpig, sg_id, lane_id, sgs_per_tg);
+}
+
+kernel void qmoe_gate_up_act_gemv_q8_bf16(
+    device const uint*           Wg_q       [[buffer(0)]],
+    device const bfloat*         Wg_s       [[buffer(1)]],
+    device const bfloat*         Wg_b       [[buffer(2)]],
+    device const uint*           Wu_q       [[buffer(3)]],
+    device const bfloat*         Wu_s       [[buffer(4)]],
+    device const bfloat*         Wu_b       [[buffer(5)]],
+    device const bfloat*         x          [[buffer(6)]],
+    device const uint*           expert_ids [[buffer(7)]],
+    device bfloat*               out        [[buffer(8)]],
+    constant QuantMoeGemvParams& p          [[buffer(9)]],
+    uint3                        tgpig      [[threadgroup_position_in_grid]],
+    uint                         sg_id      [[simdgroup_index_in_threadgroup]],
+    uint                         lane_id    [[thread_index_in_simdgroup]],
+    uint                         sgs_per_tg [[simdgroups_per_threadgroup]])
+{
+    qmoe_gate_up_act_gemv_impl<bfloat, bfloat4, 8u>(Wg_q, Wg_s, Wg_b, Wu_q, Wu_s, Wu_b, x, expert_ids, out, p,
+                                                    tgpig, sg_id, lane_id, sgs_per_tg);
+}
+
+template <typename T, typename T4, uint BITS>
+inline void qmoe_down_gemv_impl(
+    device const uint*           W_q,
+    device const T*              scales,
+    device const T*              biases,
+    device const T*              x,
+    device const uint*           expert_ids,
+    device T*                    out,
+    constant QuantMoeGemvParams& p,
+    uint3                        tgpig,
+    uint                         sg_id,
+    uint                         lane_id,
+    uint                         sgs_per_tg)
+{
+    constexpr uint ROWS_PER_SG = 4u;
+    const uint row0 = (tgpig.x * sgs_per_tg + sg_id) * ROWS_PER_SG;
+    const uint slot = tgpig.y;
+    const uint t    = tgpig.z;
+    if (row0 >= p.N || slot >= p.top_k) return;
+
+    const uint expert = expert_ids[static_cast<ulong>(t) * p.top_k + slot];
+    const uint rem = p.N - row0;
+    const bool has1 = rem > 1u;
+    const bool has2 = rem > 2u;
+    const bool has3 = rem > 3u;
+    const uint num_groups = p.K / p.group_size;
+    const ulong expert_grp_stride = static_cast<ulong>(p.N) * num_groups;
+
+    device const T4* x_v = reinterpret_cast<device const T4*>(
+        x + (static_cast<ulong>(t) * p.top_k + slot) * p.K);
+
+    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+
+    if (BITS == 4u) {
+        const uint packed_K = p.K >> 3u;
+        const uint packed_K2 = packed_K >> 1u;
+        const uint g_shift = ctz(p.group_size >> 4u);
+        const ulong expert_w_stride = static_cast<ulong>(p.N) * packed_K;
+
+        device const uint2* w0 = reinterpret_cast<device const uint2*>(
+            W_q + static_cast<ulong>(expert) * expert_w_stride + static_cast<ulong>(row0) * packed_K);
+        device const uint2* w1 = has1 ? reinterpret_cast<device const uint2*>(
+            W_q + static_cast<ulong>(expert) * expert_w_stride + static_cast<ulong>(row0 + 1u) * packed_K) : w0;
+        device const uint2* w2 = has2 ? reinterpret_cast<device const uint2*>(
+            W_q + static_cast<ulong>(expert) * expert_w_stride + static_cast<ulong>(row0 + 2u) * packed_K) : w0;
+        device const uint2* w3 = has3 ? reinterpret_cast<device const uint2*>(
+            W_q + static_cast<ulong>(expert) * expert_w_stride + static_cast<ulong>(row0 + 3u) * packed_K) : w0;
+
+        device const T* s0 = scales + static_cast<ulong>(expert) * expert_grp_stride + static_cast<ulong>(row0) * num_groups;
+        device const T* s1 = has1 ? (s0 + num_groups) : s0;
+        device const T* s2 = has2 ? (s0 + 2ul * num_groups) : s0;
+        device const T* s3 = has3 ? (s0 + 3ul * num_groups) : s0;
+        device const T* b0 = biases + static_cast<ulong>(expert) * expert_grp_stride + static_cast<ulong>(row0) * num_groups;
+        device const T* b1 = has1 ? (b0 + num_groups) : b0;
+        device const T* b2 = has2 ? (b0 + 2ul * num_groups) : b0;
+        device const T* b3 = has3 ? (b0 + 3ul * num_groups) : b0;
+
+        for (uint w2_idx = lane_id; w2_idx < packed_K2; w2_idx += 32u) {
+            const uint g = w2_idx >> g_shift;
+            const uint x_idx = w2_idx << 2u;
+            const float4 x0 = float4(x_v[x_idx]);
+            const float4 x1 = float4(x_v[x_idx + 1u]);
+            const float4 x2 = float4(x_v[x_idx + 2u]);
+            const float4 x3 = float4(x_v[x_idx + 3u]);
+            const float4 xsum4 = (x0 + x1) + (x2 + x3);
+            const float sx = (xsum4.x + xsum4.y) + (xsum4.z + xsum4.w);
+
+            acc0 += q4_dot16(w0[w2_idx], x0, x1, x2, x3, sx, float(s0[g]), float(b0[g]));
+            if (has1) acc1 += q4_dot16(w1[w2_idx], x0, x1, x2, x3, sx, float(s1[g]), float(b1[g]));
+            if (has2) acc2 += q4_dot16(w2[w2_idx], x0, x1, x2, x3, sx, float(s2[g]), float(b2[g]));
+            if (has3) acc3 += q4_dot16(w3[w2_idx], x0, x1, x2, x3, sx, float(s3[g]), float(b3[g]));
+        }
+    } else {
+        const uint packed_K = p.K >> 2u;
+        const uint packed_K2 = packed_K >> 1u;
+        const uint g_shift = ctz(p.group_size >> 3u);
+        const ulong expert_w_stride = static_cast<ulong>(p.N) * packed_K;
+
+        device const uint2* w0 = reinterpret_cast<device const uint2*>(
+            W_q + static_cast<ulong>(expert) * expert_w_stride + static_cast<ulong>(row0) * packed_K);
+        device const uint2* w1 = has1 ? reinterpret_cast<device const uint2*>(
+            W_q + static_cast<ulong>(expert) * expert_w_stride + static_cast<ulong>(row0 + 1u) * packed_K) : w0;
+        device const uint2* w2 = has2 ? reinterpret_cast<device const uint2*>(
+            W_q + static_cast<ulong>(expert) * expert_w_stride + static_cast<ulong>(row0 + 2u) * packed_K) : w0;
+        device const uint2* w3 = has3 ? reinterpret_cast<device const uint2*>(
+            W_q + static_cast<ulong>(expert) * expert_w_stride + static_cast<ulong>(row0 + 3u) * packed_K) : w0;
+
+        device const T* s0 = scales + static_cast<ulong>(expert) * expert_grp_stride + static_cast<ulong>(row0) * num_groups;
+        device const T* s1 = has1 ? (s0 + num_groups) : s0;
+        device const T* s2 = has2 ? (s0 + 2ul * num_groups) : s0;
+        device const T* s3 = has3 ? (s0 + 3ul * num_groups) : s0;
+        device const T* b0 = biases + static_cast<ulong>(expert) * expert_grp_stride + static_cast<ulong>(row0) * num_groups;
+        device const T* b1 = has1 ? (b0 + num_groups) : b0;
+        device const T* b2 = has2 ? (b0 + 2ul * num_groups) : b0;
+        device const T* b3 = has3 ? (b0 + 3ul * num_groups) : b0;
+
+        for (uint w2_idx = lane_id; w2_idx < packed_K2; w2_idx += 32u) {
+            const uint g = w2_idx >> g_shift;
+            const uint x_idx = w2_idx << 1u;
+            const float4 x0 = float4(x_v[x_idx]);
+            const float4 x1 = float4(x_v[x_idx + 1u]);
+            const float4 xsum4 = x0 + x1;
+            const float sx = (xsum4.x + xsum4.y) + (xsum4.z + xsum4.w);
+
+            acc0 += q8_dot8(w0[w2_idx], x0, x1, sx, float(s0[g]), float(b0[g]));
+            if (has1) acc1 += q8_dot8(w1[w2_idx], x0, x1, sx, float(s1[g]), float(b1[g]));
+            if (has2) acc2 += q8_dot8(w2[w2_idx], x0, x1, sx, float(s2[g]), float(b2[g]));
+            if (has3) acc3 += q8_dot8(w3[w2_idx], x0, x1, sx, float(s3[g]), float(b3[g]));
+        }
+    }
+
+    acc0 = simd_sum(acc0);
+    if (has1) acc1 = simd_sum(acc1);
+    if (has2) acc2 = simd_sum(acc2);
+    if (has3) acc3 = simd_sum(acc3);
+
+    if (lane_id == 0u) {
+        device T* dst = out + (static_cast<ulong>(t) * p.top_k + slot) * p.N;
+        dst[row0] = T(acc0);
+        if (has1) dst[row0 + 1u] = T(acc1);
+        if (has2) dst[row0 + 2u] = T(acc2);
+        if (has3) dst[row0 + 3u] = T(acc3);
+    }
+}
+
+kernel void qmoe_down_gemv_q4_f16(
+    device const uint*           W_q        [[buffer(0)]],
+    device const half*           scales     [[buffer(1)]],
+    device const half*           biases     [[buffer(2)]],
+    device const half*           x          [[buffer(3)]],
+    device const uint*           expert_ids [[buffer(4)]],
+    device half*                 out        [[buffer(5)]],
+    constant QuantMoeGemvParams& p          [[buffer(6)]],
+    uint3                        tgpig      [[threadgroup_position_in_grid]],
+    uint                         sg_id      [[simdgroup_index_in_threadgroup]],
+    uint                         lane_id    [[thread_index_in_simdgroup]],
+    uint                         sgs_per_tg [[simdgroups_per_threadgroup]])
+{
+    qmoe_down_gemv_impl<half, half4, 4u>(W_q, scales, biases, x, expert_ids, out, p,
+                                         tgpig, sg_id, lane_id, sgs_per_tg);
+}
+
+kernel void qmoe_down_gemv_q4_bf16(
+    device const uint*           W_q        [[buffer(0)]],
+    device const bfloat*         scales     [[buffer(1)]],
+    device const bfloat*         biases     [[buffer(2)]],
+    device const bfloat*         x          [[buffer(3)]],
+    device const uint*           expert_ids [[buffer(4)]],
+    device bfloat*               out        [[buffer(5)]],
+    constant QuantMoeGemvParams& p          [[buffer(6)]],
+    uint3                        tgpig      [[threadgroup_position_in_grid]],
+    uint                         sg_id      [[simdgroup_index_in_threadgroup]],
+    uint                         lane_id    [[thread_index_in_simdgroup]],
+    uint                         sgs_per_tg [[simdgroups_per_threadgroup]])
+{
+    qmoe_down_gemv_impl<bfloat, bfloat4, 4u>(W_q, scales, biases, x, expert_ids, out, p,
+                                             tgpig, sg_id, lane_id, sgs_per_tg);
+}
+
+kernel void qmoe_down_gemv_q8_f16(
+    device const uint*           W_q        [[buffer(0)]],
+    device const half*           scales     [[buffer(1)]],
+    device const half*           biases     [[buffer(2)]],
+    device const half*           x          [[buffer(3)]],
+    device const uint*           expert_ids [[buffer(4)]],
+    device half*                 out        [[buffer(5)]],
+    constant QuantMoeGemvParams& p          [[buffer(6)]],
+    uint3                        tgpig      [[threadgroup_position_in_grid]],
+    uint                         sg_id      [[simdgroup_index_in_threadgroup]],
+    uint                         lane_id    [[thread_index_in_simdgroup]],
+    uint                         sgs_per_tg [[simdgroups_per_threadgroup]])
+{
+    qmoe_down_gemv_impl<half, half4, 8u>(W_q, scales, biases, x, expert_ids, out, p,
+                                         tgpig, sg_id, lane_id, sgs_per_tg);
+}
+
+kernel void qmoe_down_gemv_q8_bf16(
+    device const uint*           W_q        [[buffer(0)]],
+    device const bfloat*         scales     [[buffer(1)]],
+    device const bfloat*         biases     [[buffer(2)]],
+    device const bfloat*         x          [[buffer(3)]],
+    device const uint*           expert_ids [[buffer(4)]],
+    device bfloat*               out        [[buffer(5)]],
+    constant QuantMoeGemvParams& p          [[buffer(6)]],
+    uint3                        tgpig      [[threadgroup_position_in_grid]],
+    uint                         sg_id      [[simdgroup_index_in_threadgroup]],
+    uint                         lane_id    [[thread_index_in_simdgroup]],
+    uint                         sgs_per_tg [[simdgroups_per_threadgroup]])
+{
+    qmoe_down_gemv_impl<bfloat, bfloat4, 8u>(W_q, scales, biases, x, expert_ids, out, p,
+                                             tgpig, sg_id, lane_id, sgs_per_tg);
 }

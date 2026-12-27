@@ -1,15 +1,19 @@
 #pragma once
 
 #include "metal_lm/config.h"
+#include "metal_lm/inkling2_model.h"
 #include "metal_lm/model.h"
 #include "metal_lm/sampler.h"
 #include "metal_lm/tokenizer.h"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -23,9 +27,12 @@ namespace metal_lm {
 
 enum class ChatTemplate : uint8_t {
     Raw = 0,
-    ChatML = 1,   // Qwen2 / Qwen2.5 / Qwen3
+    ChatML = 1,   // Qwen2 / Qwen2.5 / Qwen3 / Qwen3-MoE
     Llama3 = 2,   // Llama 3 / 3.1 / 3.2
-    Mistral = 3,  // Mistral Instruct
+    Mistral = 3,  // Mistral / Mixtral Instruct
+    Gemma = 4,    // Gemma 2 / Gemma 3 Instruct
+    Phi = 5,      // Phi-3 / Phi-3.5 / Phi-4
+    Inkling2 = 6, // Inkling-2-Mini (<|message_user|><|content_text|>...<|end_message|>)
 };
 
 struct ChatMessage {
@@ -51,6 +58,7 @@ struct EngineInfo {
     uint32_t quant_bits = 0;
     uint32_t quant_group_size = 0;
     bool is_causal = true;
+    bool has_vision = false;
     size_t weight_bytes = 0;
     double load_ms = 0.0;
 };
@@ -161,11 +169,18 @@ public:
     Session& operator=(Session&&) noexcept;
 
     void reset();
+    // Thread-safe cooperative cancellation (interrupts multi-chunk prefill or decode).
+    void request_cancel() noexcept;
+    bool is_cancel_requested() const noexcept;
     uint32_t cached_token_count() const noexcept {
-        return static_cast<uint32_t>(cached_tokens_.size());
+        return cached_token_count_ ? cached_token_count_->load(std::memory_order_relaxed) : 0u;
     }
-    uint32_t max_ctx() const noexcept { return kv_.max_seq_len(); }
-    size_t kv_memory_bytes() const noexcept { return kv_.memory_bytes(); }
+    uint32_t max_ctx() const noexcept {
+        return inkling2_cache_ ? inkling2_cache_->max_seq_len() : kv_->max_seq_len();
+    }
+    size_t kv_memory_bytes() const noexcept {
+        return inkling2_cache_ ? inkling2_cache_->memory_bytes() : kv_->memory_bytes();
+    }
 
     // Token callback receives streamed UTF-8 delta and token ID; return false to cancel.
     using TokenCallback = std::function<bool(std::string_view text, uint32_t token_id)>;
@@ -177,10 +192,23 @@ public:
                              const TokenCallback& on_token = {},
                              const TelemetryCallback& on_telemetry = {});
 
+    GenerationStats generate_mm(std::string_view prompt,
+                                std::span<const ImageInput> images,
+                                const GenerationOptions& options,
+                                const TokenCallback& on_token = {},
+                                const TelemetryCallback& on_telemetry = {});
+
     GenerationStats generate_tokens(std::span<const uint32_t> prompt_tokens,
                                     const GenerationOptions& options,
                                     const TokenCallback& on_token = {},
                                     const TelemetryCallback& on_telemetry = {});
+
+    GenerationStats generate_tokens_mm(std::span<const uint32_t> prompt_tokens,
+                                       std::span<const PreprocessedImage> images,
+                                       std::span<const int32_t> vis_row_idx,
+                                       const GenerationOptions& options,
+                                       const TokenCallback& on_token = {},
+                                       const TelemetryCallback& on_telemetry = {});
 
     // Single-pass forward evaluation extracting FP32 logits for candidate token IDs at the last token.
     ForwardStats score_candidates(std::span<const uint32_t> token_ids,
@@ -200,8 +228,13 @@ private:
                                     double last_gpu_ms) const;
 
     Engine* engine_ = nullptr;
-    KVCache kv_;
+    std::optional<KVCache> kv_;
+    std::optional<Inkling2Cache> inkling2_cache_;
     std::vector<uint32_t> cached_tokens_;
+    std::unique_ptr<std::atomic<uint32_t>> cached_token_count_;
+    std::unique_ptr<std::atomic<uint32_t>> kv_used_tokens_;
+    std::unique_ptr<std::atomic<bool>> cancel_requested_;
+    mutable std::unique_ptr<std::mutex> telemetry_mu_;
 
     // Rolling session telemetry state
     uint32_t turn_count_ = 0;
@@ -223,10 +256,13 @@ public:
     Engine& operator=(const Engine&) = delete;
 
     const EngineInfo& info() const noexcept { return info_; }
-    const ModelConfig& config() const noexcept { return model_->config(); }
+    const ModelConfig& config() const noexcept { return model_ ? model_->config() : compat_config_; }
     const Tokenizer& tokenizer() const noexcept { return tokenizer_; }
-    TransformerModel& model() noexcept { return *model_; }
-    const TransformerModel& model() const noexcept { return *model_; }
+    bool is_inkling2() const noexcept { return inkling2_model_ != nullptr; }
+    TransformerModel& model();
+    const TransformerModel& model() const;
+    Inkling2Model& inkling2_model();
+    const Inkling2Model& inkling2_model() const;
     const metal::Device& device() const noexcept { return *device_; }
 
     std::unique_ptr<Session> create_session(uint32_t max_ctx = 4096);
@@ -244,11 +280,19 @@ private:
            Tokenizer tokenizer,
            std::unique_ptr<TransformerModel> model,
            EngineInfo info);
+    Engine(std::unique_ptr<metal::Device> device,
+           std::unique_ptr<metal::ShaderRegistry> shaders,
+           Tokenizer tokenizer,
+           std::unique_ptr<Inkling2Model> inkling2_model,
+           ModelConfig compat_config,
+           EngineInfo info);
 
     std::unique_ptr<metal::Device> device_;
     std::unique_ptr<metal::ShaderRegistry> shaders_;
     Tokenizer tokenizer_;
     std::unique_ptr<TransformerModel> model_;
+    std::unique_ptr<Inkling2Model> inkling2_model_;
+    ModelConfig compat_config_;
     EngineInfo info_;
 };
 

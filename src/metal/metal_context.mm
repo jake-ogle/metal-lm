@@ -135,6 +135,9 @@ const ComputePipeline& ShaderLibrary::get_pipeline(std::string_view function_nam
         NSString* name = [[NSString alloc] initWithBytes:function_name.data()
                                                   length:function_name.size()
                                                 encoding:NSUTF8StringEncoding];
+        if (!name) {
+            throw std::runtime_error("Invalid UTF-8 Metal kernel function name: " + key);
+        }
         id<MTLFunction> fn = [impl_->library newFunctionWithName:name];
         if (!fn) {
             throw std::runtime_error("Metal kernel function not found: " + key);
@@ -186,6 +189,12 @@ ComputeEncoder& ComputeEncoder::operator=(ComputeEncoder&& other) noexcept {
 }
 
 void ComputeEncoder::set_pipeline(const ComputePipeline& pipeline) {
+    if (!handle_ || ended_) {
+        throw std::logic_error("ComputeEncoder is not active");
+    }
+    if (!pipeline.valid()) {
+        throw std::invalid_argument("ComputePipeline is not initialized");
+    }
     id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)handle_;
     id<MTLComputePipelineState> pso =
         (__bridge id<MTLComputePipelineState>)pipeline.native_handle();
@@ -193,6 +202,15 @@ void ComputeEncoder::set_pipeline(const ComputePipeline& pipeline) {
 }
 
 void ComputeEncoder::set_buffer(uint32_t index, const Buffer& buffer, size_t offset) {
+    if (!handle_ || ended_) {
+        throw std::logic_error("ComputeEncoder is not active");
+    }
+    if (!buffer.valid()) {
+        throw std::invalid_argument("Buffer is not initialized");
+    }
+    if (offset > buffer.size()) {
+        throw std::out_of_range("Buffer offset exceeds buffer size");
+    }
     id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)handle_;
     id<MTLBuffer> buf = (__bridge id<MTLBuffer>)buffer.native_handle();
     [enc setBuffer:buf offset:static_cast<NSUInteger>(offset) atIndex:index];
@@ -306,6 +324,7 @@ void CommandBuffer::commit() {
 }
 
 void CommandBuffer::wait_until_completed() {
+    if (!handle_) return;
     @autoreleasepool {
         id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>)handle_;
         [cb waitUntilCompleted];
@@ -353,7 +372,8 @@ std::unique_ptr<Device> Device::create_default() {
         impl->device = dev;
         impl->queue = queue;
 
-        impl->info.name = [[dev name] UTF8String];
+        const char* dev_name_utf8 = [[dev name] UTF8String];
+        impl->info.name = dev_name_utf8 ? std::string(dev_name_utf8) : "Apple GPU";
         impl->info.recommended_max_working_set_bytes =
             static_cast<uint64_t>([dev recommendedMaxWorkingSetSize]);
         impl->info.max_threadgroup_memory_bytes =
@@ -380,6 +400,11 @@ uint64_t Device::current_allocated_bytes() const noexcept {
 Buffer Device::create_buffer(size_t bytes, StorageMode mode) const {
     if (bytes == 0) {
         throw std::invalid_argument("Buffer size must be > 0");
+    }
+    if (impl_->info.max_buffer_length > 0 && bytes > impl_->info.max_buffer_length) {
+        throw std::runtime_error("Requested Metal buffer size (" + std::to_string(bytes) +
+                                 ") exceeds device max_buffer_length (" +
+                                 std::to_string(impl_->info.max_buffer_length) + ")");
     }
     @autoreleasepool {
         MTLResourceOptions opts = (mode == StorageMode::Shared)
@@ -433,6 +458,9 @@ ShaderLibrary Device::compile_source(std::string_view msl_source, bool fast_math
         NSString* src = [[NSString alloc] initWithBytes:msl_source.data()
                                                  length:msl_source.size()
                                                encoding:NSUTF8StringEncoding];
+        if (!src) {
+            throw std::runtime_error("MSL shader source is not valid UTF-8");
+        }
         MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
         if (@available(macOS 15.0, *)) {
             opts.languageVersion = MTLLanguageVersion3_2;
